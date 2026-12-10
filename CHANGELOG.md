@@ -1,5 +1,11 @@
 # @marcoazzurrini/penna
 
+## 0.5.0
+
+### Minor Changes
+
+- 98e4ea8: Open a screen as a web page: a Preview link above each screen opens it alone in a new tab, fluid to the window's width, with triggers running and live updates.
+
 ## 0.4.0
 
 ### Minor Changes
