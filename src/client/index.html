@@ -7,7 +7,7 @@
     <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
     <meta name="color-scheme" content="light dark" />
     <!-- Apply the saved theme before first paint, so there is no flash. -->
-    <script>document.documentElement.dataset.theme = localStorage.getItem("penna:theme") || "system";</script>
+    <script>document.documentElement.dataset.theme = localStorage.getItem("penna:theme") || "system";if (new URLSearchParams(location.search).has("preview")) document.documentElement.classList.add("preview");</script>
     <style id="tailwind"></style>
     <link rel="stylesheet" href="./styles.css" />
   </head>

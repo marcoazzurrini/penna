@@ -119,7 +119,7 @@ export function createCamera(opts: CameraOptions) {
   });
 
   // Drag pans, click selects.
-  const onHud = (target: EventTarget | null) => target instanceof Element && !!target.closest("#hud, #problems");
+  const onHud = (target: EventTarget | null) => target instanceof Element && !!target.closest("#hud, #problems, .label-preview");
   let drag: { x: number; y: number; cx: number; cy: number; moved: boolean; id: number } | null = null;
   viewport.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 && e.button !== 1) return;
