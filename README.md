@@ -45,6 +45,7 @@ Every folder with its own `.penna/`, such as each git worktree of a repo, gets i
 - Shift+1 fits everything. Shift+2 zooms to the selection.
 - Cmd/Ctrl+Z undoes the agent's last change. Shift+Cmd/Ctrl+Z redoes it.
 - "Follow agent" jumps to the page the agent is editing.
+- Preview, above each screen on the right, opens that screen as a web page in a new tab. The screen fills the window, so breakpoints respond to its width, triggers run, and the page updates while the agent works.
 - Play (P) makes the design interactive: a click runs the node's triggers instead of selecting it. R replays. Esc, or Play again, puts everything back.
 
 ## Motion

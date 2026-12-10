@@ -5,6 +5,7 @@ import { createCamera, type Rect } from "./camera.ts";
 import { startHeadless } from "./headless.ts";
 import { DocModel } from "./model.ts";
 import { createPlay } from "./play.ts";
+import { previewUrl, startPreview } from "./preview.ts";
 import { fontFamilies, loadFonts, renderNode, setKeyframes, setTailwindCss } from "./render.ts";
 import { createSidebar } from "./sidebar.ts";
 
@@ -192,6 +193,23 @@ function startViewer() {
     }
   }
 
+  /** The line above a screen: its name, and a link that opens it as a web page. */
+  function newLabel(): HTMLElement {
+    const label = document.createElement("div");
+    label.className = "label";
+    const name = document.createElement("span");
+    name.className = "label-name";
+    const link = document.createElement("a");
+    link.className = "label-preview";
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.draggable = false;
+    link.title = "Open this screen as a web page in a new tab";
+    link.innerHTML = `<i class="ico" style="--i:url(/icon/external-link.svg)"></i><span>Preview</span>`;
+    label.append(name, link);
+    return label;
+  }
+
   let lastPage = "";
   let resendSizes = false;
   /** `layersChanged` says whether the open page's nodes, name, or order changed. */
@@ -228,9 +246,9 @@ function startViewer() {
       if (content) wrap.appendChild(content);
       if (prev) prev.el.replaceWith(wrap);
       else world.appendChild(wrap);
-      const label = prev?.label ?? document.createElement("div");
-      label.className = "label";
-      label.textContent = node.name ?? node.id;
+      const label = prev?.label ?? newLabel();
+      label.firstElementChild!.textContent = node.name ?? node.id;
+      (label.lastElementChild as HTMLAnchorElement).href = previewUrl(pg!.id, node.id);
       if (!prev) labels.appendChild(label);
       rendered.set(node.id, { el: wrap, label, sig, node });
     }
@@ -423,7 +441,7 @@ function startViewer() {
       const x = (r.node.x ?? 0) * cam.z + cam.x;
       const y = (r.node.y ?? 0) * cam.z + cam.y - 18;
       r.label.style.transform = `translate(${x}px,${y}px)`;
-      r.label.style.maxWidth = Math.max((sizes.get(id)?.w ?? 0) * cam.z, 40) + "px";
+      r.label.style.width = Math.max((sizes.get(id)?.w ?? 0) * cam.z, 40) + "px";
       r.label.classList.toggle("selected", id === selected);
     }
     placeBox(hoverBox, hovered && hovered !== selected ? hovered : null);
@@ -499,8 +517,11 @@ function startViewer() {
   connect();
 }
 
-if (new URLSearchParams(location.search).has("headless")) {
+const params = new URLSearchParams(location.search);
+if (params.has("headless")) {
   startHeadless();
+} else if (params.has("preview")) {
+  startPreview(params);
 } else {
   startViewer();
 }
