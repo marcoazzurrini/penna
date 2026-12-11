@@ -3,6 +3,7 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { ownThread } from "./chat.ts";
 import { ExecClient, listServers } from "./client.ts";
 import { pkgPath } from "./paths.ts";
 import { gitBranch, repoName } from "./project.ts";
@@ -84,7 +85,7 @@ export async function runMcp(root: string) {
       },
     },
     async (args) => {
-      const r = await client.exec(args);
+      const r = await client.exec({ ...args, thread: ownThread() });
       const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [
         { type: "text", text: `${r.text}\n\n${viewerLine(r.info.url)}` },
       ];

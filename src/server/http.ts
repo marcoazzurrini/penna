@@ -3,6 +3,9 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
+import { cleanComments, formatComments } from "../shared/comments.ts";
+import { indexDoc } from "../shared/tree.ts";
+import { sendToThread, validThread } from "./chat.ts";
 import { Executor, type ExecRequest, type ExecResult } from "./execute.ts";
 import { fontsCss } from "./fonts.ts";
 import { Headless } from "./headless.ts";
@@ -66,6 +69,8 @@ export interface PennaServer {
   info: ServerInfo;
   store: Store;
   exec(req: ExecRequest): Promise<ExecResult>;
+  /** Where viewer comments go. Tests replace `send`. */
+  chat: { send(thread: string, text: string): Promise<void> };
   close(): Promise<void>;
 }
 
@@ -113,7 +118,29 @@ export async function startServer(root: string, preferredPort = defaultPort(root
     for (const ws of clients) ws.send(text);
   });
 
-  const exec = (req: ExecRequest) => executor.run(req);
+  // Viewer comments go to the agent that last edited the design, or else to the one that
+  // last called. Only agents inside T3 Code send a thread id.
+  const chat = { send: sendToThread };
+  let editedBy: string | null = null;
+  let calledBy: string | null = null;
+  const exec = (req: ExecRequest) => {
+    if (validThread(req.thread)) calledBy = req.thread;
+    return executor.run(req);
+  };
+
+  async function sendComments(input: unknown): Promise<{ ok: boolean; error?: string }> {
+    const comments = cleanComments(input);
+    if (!comments.length) return { ok: false, error: "There is no comment to send." };
+    const thread = editedBy ?? calledBy;
+    if (!thread) return { ok: false, error: "No T3 Code agent has used this canvas since it started. Copy the comments instead." };
+    const doc = store.get();
+    try {
+      await chat.send(thread, formatComments(doc, indexDoc(doc), comments));
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: `Could not send to T3 Code: ${(err as Error).message}` };
+    }
+  }
   const token = crypto.randomBytes(32).toString("base64url");
   let port = 0;
 
@@ -132,8 +159,9 @@ export async function startServer(root: string, preferredPort = defaultPort(root
     const want = Buffer.from(`Bearer ${token}`);
     return given.length === want.length && crypto.timingSafeEqual(given, want);
   };
-  executor.onCommit = (page) => {
+  executor.onCommit = (page, req) => {
     focus = page;
+    if (validThread(req.thread)) editedBy = req.thread;
   };
 
   const server = http.createServer(async (req, res) => {
@@ -190,7 +218,7 @@ export async function startServer(root: string, preferredPort = defaultPort(root
     ws.send(JSON.stringify(wire.full(store.get(), store.rev)));
     ws.on("close", () => clients.delete(ws));
     ws.on("message", (data) => {
-      let msg: { t: string; page?: string; ids?: string[]; sizes?: Record<string, [number, number]> };
+      let msg: { t: string; page?: string; ids?: string[]; sizes?: Record<string, [number, number]>; comments?: unknown };
       try {
         msg = JSON.parse(String(data));
       } catch {
@@ -202,6 +230,11 @@ export async function startServer(root: string, preferredPort = defaultPort(root
         for (const [id, s] of Object.entries(msg.sizes)) {
           if (Array.isArray(s) && Number.isFinite(s[0]) && Number.isFinite(s[1])) store.sizes.set(id, [s[0], s[1]]);
         }
+      }
+      else if (msg.t === "comments") {
+        void sendComments(msg.comments).then((r) => {
+          if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ t: "commented", ...r }));
+        });
       }
       else if (msg.t === "undo") store.undo();
       else if (msg.t === "redo") store.redo();
@@ -231,7 +264,7 @@ export async function startServer(root: string, preferredPort = defaultPort(root
     server.closeAllConnections();
     await new Promise((r) => server.close(r));
   };
-  return { info, store, exec, close };
+  return { info, store, exec, chat, close };
 }
 
 function listen(server: http.Server, port: number, root: string, tries = 20): Promise<number> {

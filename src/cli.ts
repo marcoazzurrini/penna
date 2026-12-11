@@ -2,6 +2,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { ownThread } from "./server/chat.ts";
 import { ExecClient, findServer, listServers, spawnServer } from "./server/client.ts";
 import { AlreadyRunning, startServer } from "./server/http.ts";
 import { runMcp } from "./server/mcp.ts";
@@ -109,7 +110,7 @@ async function main() {
       if (!code || code === "-") code = fs.readFileSync(0, "utf8");
       if (!(await findServer(root))) await spawnServer(root);
       const client = new ExecClient(root);
-      const r = await client.exec({ code });
+      const r = await client.exec({ code, thread: ownThread() });
       console.log(r.text);
       if (r.shots.length) {
         const dir = path.join(root, ".penna", ".shots");

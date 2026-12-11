@@ -16,6 +16,8 @@ export interface ExecRequest {
   code?: string;
   editId?: string;
   edits?: Edit[];
+  /** The T3 Code thread of the agent that makes the call, so viewer comments can reach it. */
+  thread?: string;
 }
 
 export interface Shot {
@@ -48,7 +50,7 @@ export class Executor {
   private ctx = vm.createContext({});
   private queue: Promise<unknown> = Promise.resolve();
   /** Called just before a change is committed, with the page the snippet worked on. */
-  onCommit?: (page: string) => void;
+  onCommit?: (page: string, req: ExecRequest) => void;
   /** Time limits in ms. Tests shorten them. */
   limits = { sync: SYNC_LIMIT, total: TOTAL_LIMIT };
 
@@ -94,7 +96,7 @@ export class Executor {
       if (process.env.PENNA_VERIFY_INDEX) session.work.verify();
       session.checkTriggers();
       if (session.changed) {
-        this.onCommit?.(session.work.pageId);
+        this.onCommit?.(session.work.pageId, req);
         this.store.commit(session.doc, session.work.touched);
       }
     } catch (err) {
