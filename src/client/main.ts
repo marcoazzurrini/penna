@@ -1,7 +1,9 @@
+import { formatComments } from "../shared/comments.ts";
 import { refsIn } from "../shared/tree.ts";
 import type { PennaNode, PennaPage } from "../shared/types.ts";
 import type { DocMessage } from "../shared/wire.ts";
 import { createCamera, type Rect } from "./camera.ts";
+import { createComments } from "./comments.ts";
 import { startHeadless } from "./headless.ts";
 import { DocModel } from "./model.ts";
 import { createPlay } from "./play.ts";
@@ -94,7 +96,9 @@ function startViewer() {
     zoomLabel: zoomBtn,
     onMove: updateOverlay,
     onRest: saveCamera,
-    onClick: (x, y) => (play.on ? play.click(x, y) : select(hitTest(x, y), false)),
+    onClick: (x, y) => (play.on ? play.click(x, y) : comments.on ? comments.click(x, y) : select(hitTest(x, y), false)),
+    drawing: () => comments.on,
+    onDraw: (corners, done) => comments.marquee(corners, done),
     onHover: (x, y) => {
       if (!play.on) queueHover(x, y);
     },
@@ -132,14 +136,18 @@ function startViewer() {
       statusEl.title = "Disconnected. Retrying…";
       setTimeout(connect, 1000);
     };
-    ws.onmessage = (e) => onMessage(JSON.parse(e.data) as DocMessage);
+    ws.onmessage = (e) => onMessage(JSON.parse(e.data));
   }
 
-  function send(msg: object) {
-    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+  /** Returns false when there is no connection to send on. */
+  function send(msg: object): boolean {
+    if (ws?.readyState !== WebSocket.OPEN) return false;
+    ws.send(JSON.stringify(msg));
+    return true;
   }
 
-  function onMessage(msg: DocMessage) {
+  function onMessage(msg: DocMessage | { t: "commented"; ok: boolean; error?: string }) {
+    if (msg.t === "commented") return comments.result(msg);
     if (msg.t !== "doc") return;
     const label = msg.branch ? `${msg.project} · ${msg.branch}` : msg.project;
     if (msg.project !== project || projectEl.textContent !== label) {
@@ -147,6 +155,7 @@ function startViewer() {
       projectEl.textContent = label;
       projectEl.title = label;
       document.title = `penna · ${label}`;
+      comments.load();
     }
     const first = !model.doc;
     const changedPages = model.apply(msg);
@@ -447,6 +456,7 @@ function startViewer() {
     placeBox(hoverBox, hovered && hovered !== selected ? hovered : null);
     const rect = placeBox(selectBox, selected);
     renderInfo(rect);
+    comments.update();
   }
 
   function renderInfo(rect: DOMRect | null) {
@@ -470,6 +480,7 @@ function startViewer() {
   function setPlay(value: boolean) {
     play.set(value);
     if (value) {
+      comments.set(false);
       play.replay();
       setHover(null);
     }
@@ -480,15 +491,39 @@ function startViewer() {
     updateOverlay();
   }
   playBtn.onclick = () => setPlay(!play.on);
+
+  // ---------- Comments ----------
+
+  const comments = createComments({
+    viewport,
+    world,
+    layer: $<HTMLElement>("comments"),
+    button: $<HTMLButtonElement>("comment"),
+    bar: $<HTMLElement>("comment-bar"),
+    note: $<HTMLElement>("comment-note"),
+    camera: () => camera.current,
+    pageId: () => pageId,
+    hitTest,
+    format: (list) => (model.doc ? formatComments(model.doc, model.index, list) : ""),
+    send: (list) => send({ t: "comments", comments: list }),
+    load: () => storage.get(key("comments")),
+    save: (json) => storage.set(key("comments"), json),
+    // Play mode and comment mode both take the click, so only one is on at a time.
+    onToggle(on) {
+      if (on && play.on) setPlay(false);
+    },
+  });
   setPlay(false);
 
   // ---------- Keyboard ----------
 
   window.addEventListener("keydown", (e) => {
     // Typing in a field must not trigger shortcuts. A checkbox takes no typing.
-    if ((e.target instanceof HTMLInputElement && e.target.type !== "checkbox") || e.target instanceof HTMLSelectElement) return;
+    if ((e.target instanceof HTMLInputElement && e.target.type !== "checkbox") || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement) return;
     const mod = e.metaKey || e.ctrlKey;
     if (!mod && !e.altKey && e.key.toLowerCase() === "p") setPlay(!play.on);
+    else if (!mod && !e.altKey && e.key.toLowerCase() === "c") comments.set(!comments.on);
+    else if (e.key === "Escape" && comments.on) comments.set(false);
     else if (!mod && !e.altKey && e.key.toLowerCase() === "r" && play.on) play.replay();
     else if (e.key === "Escape" && play.on) setPlay(false);
     else if (e.shiftKey && e.code === "Digit1") fitAll();

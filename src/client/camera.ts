@@ -28,6 +28,10 @@ export interface CameraOptions {
   onHover(x: number, y: number): void;
   /** The pointer left the canvas, or a drag began. */
   onHoverEnd(): void;
+  /** Whether a drag draws a rectangle instead of moving the camera. */
+  drawing?(): boolean;
+  /** The rectangle a drag draws, in screen coordinates. `done` is true when the drag ends. */
+  onDraw?(corners: { x0: number; y0: number; x1: number; y1: number }, done: boolean): void;
 }
 
 const MIN_ZOOM = 0.02;
@@ -119,23 +123,25 @@ export function createCamera(opts: CameraOptions) {
   });
 
   // Drag pans, click selects.
-  const onHud = (target: EventTarget | null) => target instanceof Element && !!target.closest("#hud, #problems, .label-preview");
-  let drag: { x: number; y: number; cx: number; cy: number; moved: boolean; id: number } | null = null;
+  const onHud = (target: EventTarget | null) => target instanceof Element && !!target.closest("#hud, #problems, .label-preview, [data-ui]");
+  let drag: { x: number; y: number; cx: number; cy: number; moved: boolean; id: number; draw: boolean } | null = null;
   viewport.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 && e.button !== 1) return;
     if (onHud(e.target)) return;
-    drag = { x: e.clientX, y: e.clientY, cx: cam.x, cy: cam.y, moved: false, id: e.pointerId };
+    // The middle button always moves the camera.
+    drag = { x: e.clientX, y: e.clientY, cx: cam.x, cy: cam.y, moved: false, id: e.pointerId, draw: e.button === 0 && !!opts.drawing?.() };
   });
   window.addEventListener("pointermove", (e) => {
     if (drag && drag.id === e.pointerId) {
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
       if (!drag.moved && Math.hypot(dx, dy) > 3) {
         drag.moved = true;
-        viewport.classList.add("panning");
+        if (!drag.draw) viewport.classList.add("panning");
         viewport.setPointerCapture(e.pointerId);
         opts.onHoverEnd();
       }
-      if (drag.moved) {
+      if (drag.moved && drag.draw) opts.onDraw?.({ x0: drag.x, y0: drag.y, x1: e.clientX, y1: e.clientY }, false);
+      else if (drag.moved) {
         cam.x = drag.cx + dx;
         cam.y = drag.cy + dy;
         apply();
@@ -147,6 +153,7 @@ export function createCamera(opts: CameraOptions) {
   window.addEventListener("pointerup", (e) => {
     if (!drag || drag.id !== e.pointerId) return;
     const wasClick = !drag.moved;
+    if (drag.moved && drag.draw) opts.onDraw?.({ x0: drag.x, y0: drag.y, x1: e.clientX, y1: e.clientY }, true);
     drag = null;
     viewport.classList.remove("panning");
     if (wasClick && e.button === 0 && !onHud(e.target)) opts.onClick(e.clientX, e.clientY);

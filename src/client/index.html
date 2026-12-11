@@ -33,6 +33,7 @@
       <main id="viewport">
         <div id="world" class="pn-root"></div>
         <div id="labels"></div>
+        <div id="comments"></div>
         <div id="hover-box" class="box"></div>
         <div id="select-box" class="box"></div>
         <div id="problems" role="alert" hidden></div>
@@ -42,7 +43,14 @@
         </div>
         <footer id="hud">
           <div id="info"></div>
+          <div id="comment-note" role="status" hidden></div>
           <div class="hud-right">
+            <span id="comment-bar" hidden>
+              <button id="comment-send" type="button" class="hud-btn primary" title="Send the comments to the chat of the agent that last edited the design"><i class="ico" style="--i:url(/icon/send.svg)"></i><span></span></button>
+              <button id="comment-copy" type="button" class="hud-btn" title="Copy the comments, to paste them in a chat" aria-label="Copy the comments"><i class="ico" style="--i:url(/icon/copy.svg)"></i></button>
+              <button id="comment-clear" type="button" class="hud-btn" title="Discard the comments" aria-label="Discard the comments"><i class="ico" style="--i:url(/icon/trash-2.svg)"></i></button>
+            </span>
+            <button id="comment" type="button" class="hud-btn" aria-pressed="false" title="Comment mode: click a layer or draw a rectangle, then write a note for the agent (C)."><i class="ico" style="--i:url(/icon/message-square-plus.svg)"></i><span>Comment</span></button>
             <button id="play" type="button" aria-pressed="false" title="Play mode: clicks run the design's triggers (P). R replays."><i class="ico"></i><span>Play</span></button>
             <label class="follow" title="Jump to where the agent is working"><input type="checkbox" id="follow" checked /> Follow agent</label>
             <span id="status" title="Connection"></span>

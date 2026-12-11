@@ -46,6 +46,7 @@ Every folder with its own `.penna/`, such as each git worktree of a repo, gets i
 - Cmd/Ctrl+Z undoes the agent's last change. Shift+Cmd/Ctrl+Z redoes it.
 - "Follow agent" jumps to the page the agent is editing.
 - Preview, above each screen on the right, opens that screen as a web page in a new tab. The screen fills the window, so breakpoints respond to its width, triggers run, and the page updates while the agent works.
+- Comment (C) lets you give the agent feedback on exact places. Click a layer, or draw a rectangle around several, and write a note. Notes wait as numbered pins. "Send" posts them all, with the layers they are about, to the chat of the agent that last edited the design. This needs T3 Code; anywhere else, use the copy button and paste.
 - Play (P) makes the design interactive: a click runs the node's triggers instead of selecting it. R replays. Esc, or Play again, puts everything back.
 
 ## Motion

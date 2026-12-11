@@ -53,6 +53,7 @@ RULES
 - Name nodes you will reference later. The result lists `name=id` for every named node you created.
 - Globals assigned without let/const persist between calls, e.g. `home = Insert(...)`.
 - Read before editing an existing design: `Print(Tree())`.
+- The user can comment on layers in the viewer. The comments arrive as a chat message that names each layer as "name" (id). Use those ids as paths, and answer every comment.
 - Give screens an explicit width (1440 desktop, 390 mobile) and let height grow.
 - Verify with `Check`, and take one `Screenshot` per finished section, in the same call that builds it.
 - Verify motion with `Motion`, and take one `Filmstrip` per finished interaction.

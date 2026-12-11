@@ -400,7 +400,8 @@ body {
   text-align: right;
   cursor: pointer;
 }
-#play {
+#play,
+.hud-btn {
   display: flex;
   align-items: center;
   gap: 4px;
@@ -413,10 +414,148 @@ body {
   padding: 2px 6px 2px 4px;
   cursor: pointer;
 }
-#play:hover {
+#play:hover,
+.hud-btn:hover {
   background: var(--ui-hover);
 }
-#play[aria-pressed="true"] {
+#play[aria-pressed="true"],
+.hud-btn[aria-pressed="true"],
+.hud-btn.primary {
+  background: var(--ui-accent);
+  color: #fff;
+}
+.hud-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.hud-btn:not(:has(span)) {
+  padding: 2px 4px;
+}
+
+/* Comments: marked areas with numbered pins, and the box a note is written in. */
+#comment-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+#comment-bar[hidden],
+#comment-note[hidden],
+.c-delete[hidden] {
+  display: none;
+}
+#comment-note {
+  position: absolute;
+  left: 0;
+  bottom: 40px;
+  max-width: 340px;
+  padding: 6px 10px;
+  border: 1px solid var(--ui-line);
+  border-radius: 8px;
+  background: var(--ui-bg);
+}
+#comment-note.bad {
+  border-color: light-dark(oklch(0.8 0.12 60), oklch(0.5 0.1 60));
+  background: light-dark(oklch(0.97 0.04 85), oklch(0.3 0.05 70));
+}
+#viewport.commenting {
+  cursor: crosshair;
+}
+#viewport.commenting #select-box,
+#viewport.commenting #info {
+  display: none !important;
+}
+#comments {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.c-area {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border: 1.5px dashed var(--ui-accent);
+  border-radius: 3px;
+  background: color-mix(in oklch, var(--ui-accent) 8%, transparent);
+}
+.c-draft {
+  border-style: solid;
+}
+.c-pin {
+  position: absolute;
+  top: -10px;
+  right: -10px;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--ui-accent);
+  color: #fff;
+  font: 600 11px/20px system-ui, sans-serif;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.c-pop {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 280px;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--ui-line);
+  border-radius: 10px;
+  background: var(--ui-bg);
+  box-shadow: 0 6px 24px oklch(0 0 none / 0.18);
+  color: var(--ui-fg);
+  font: 12px/1.4 system-ui, -apple-system, sans-serif;
+  pointer-events: auto;
+  cursor: default;
+}
+.c-pop textarea {
+  resize: none;
+  padding: 6px 8px;
+  border: 1px solid var(--ui-line);
+  border-radius: 6px;
+  background: var(--ui-bg);
+  color: inherit;
+  font: 13px/1.4 system-ui, -apple-system, sans-serif;
+}
+.c-pop textarea:focus {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: -1px;
+}
+.c-pop-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.c-pop-what {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ui-muted);
+}
+.c-pop button {
+  display: flex;
+  align-items: center;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.c-pop button:hover {
+  background: var(--ui-hover);
+}
+.c-pop .c-add {
   background: var(--ui-accent);
   color: #fff;
 }
