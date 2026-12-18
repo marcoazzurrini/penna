@@ -56,6 +56,7 @@ export async function runMcp(root: string) {
     },
     async () => {
       const { info, local } = await client.server();
+      await client.hello(ownThread());
       const lines = [
         viewerLine(info.url),
         `Root: ${root}`,
@@ -101,7 +102,7 @@ export async function runMcp(root: string) {
   await server.connect(transport);
   // Start the viewer now, so the first call is fast and status has a URL at once. Only
   // for projects that use penna: starting a server would create .penna/ anywhere else.
-  if (fs.existsSync(path.join(root, ".penna"))) client.server().catch((err) => process.stderr.write(`penna: ${err?.message ?? err}\n`));
+  if (fs.existsSync(path.join(root, ".penna"))) client.hello(ownThread()).catch((err) => process.stderr.write(`penna: ${err?.message ?? err}\n`));
   const shutdown = async () => {
     await client.close();
     process.exit(0);
