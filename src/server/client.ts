@@ -23,10 +23,14 @@ export async function findServer(root: string): Promise<ServerInfo | null> {
   }
 }
 
-/** Start `penna dev` as a detached background process and wait until it answers. */
-export async function spawnServer(root: string): Promise<ServerInfo> {
+/**
+ * Start `penna dev` as a detached background process and wait until it answers. With
+ * `parent`, the server stops when the process with that pid is gone.
+ */
+export async function spawnServer(root: string, parent?: number): Promise<ServerInfo> {
   // argv[1] is the penna CLI script, whether it runs from src/ or dist/.
-  const child = spawn(process.execPath, [process.argv[1], "dev", "--quiet"], { cwd: root, detached: true, stdio: "ignore" });
+  const args = [process.argv[1], "dev", "--quiet", ...(parent ? ["--parent", String(parent)] : [])];
+  const child = spawn(process.execPath, args, { cwd: root, detached: true, stdio: "ignore" });
   child.unref();
   for (let i = 0; i < 100; i++) {
     await new Promise((r) => setTimeout(r, 100));
@@ -69,15 +73,29 @@ export async function listServers(root: string): Promise<WorktreeServer[]> {
 
 /**
  * Routes exec calls to the project's server. Uses a running server when there is one,
- * otherwise starts one inside this process.
+ * otherwise starts one: inside this process, or with `ownProcess` as a process of its
+ * own that stops with this one.
+ *
+ * An agent's MCP server needs `ownProcess`. T3 Code lists the local servers of a chat,
+ * and skips a server that runs in the agent's own process group.
  */
 export class ExecClient {
   private local: PennaServer | null = null;
   private starting: Promise<PennaServer> | null = null;
+  private spawning: Promise<ServerInfo> | null = null;
+  /** Pid of the server this client started as its own process. */
+  private spawned: number | null = null;
   private root: string;
+  private ownProcess: boolean;
 
-  constructor(root: string) {
+  constructor(root: string, opts: { ownProcess?: boolean } = {}) {
     this.root = root;
+    this.ownProcess = opts.ownProcess ?? false;
+  }
+
+  /** Whether the project's server was started by this client and stops with it. */
+  owns(info: ServerInfo): boolean {
+    return this.local !== null || info.pid === this.spawned;
   }
 
   /** The project's server: a running one, else one started in this process. */
@@ -85,6 +103,16 @@ export class ExecClient {
     if (this.local) return { info: this.local.info, local: this.local };
     const remote = await findServer(this.root);
     if (remote) return { info: remote, local: null };
+    if (this.ownProcess) {
+      // Calls that arrive while the server starts share one start.
+      this.spawning ??= spawnServer(this.root, process.pid).finally(() => {
+        this.spawning = null;
+      });
+      const info = await this.spawning;
+      // Another process may have won the start. Then the server is not ours to stop.
+      this.spawned ??= info.pid;
+      return { info, local: null };
+    }
     // Calls that arrive while the server starts share one start.
     this.starting ??= startServer(this.root)
       .then((s) => {
@@ -120,10 +148,13 @@ export class ExecClient {
     return { ...((await res.json()) as WireResult), info };
   }
 
-  /** Tell the server which T3 Code thread this session runs in, so comments reach it before its first edit. */
+  /**
+   * Start the project's server if none runs, and tell it which T3 Code thread this
+   * session runs in, so comments reach it before its first edit.
+   */
   async hello(thread: string | undefined) {
-    if (!thread) return;
     const { info, local } = await this.server();
+    if (!thread) return;
     if (local) return local.hello(thread);
     // A server from an older version has no such route. Comments then wait for the first call.
     await fetch(info.url + "/api/hello", {
@@ -136,5 +167,12 @@ export class ExecClient {
 
   async close() {
     await this.local?.close();
+    if (this.spawned === null) return;
+    const info = await findServer(this.root);
+    if (info?.pid === this.spawned) {
+      try {
+        process.kill(this.spawned, "SIGTERM");
+      } catch {}
+    }
   }
 }

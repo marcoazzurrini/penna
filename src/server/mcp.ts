@@ -10,7 +10,7 @@ import { gitBranch, repoName } from "./project.ts";
 
 export async function runMcp(root: string) {
   const skillDir = pkgPath("skill");
-  const client = new ExecClient(root);
+  const client = new ExecClient(root, { ownProcess: true });
   const { version } = JSON.parse(fs.readFileSync(pkgPath("package.json"), "utf8")) as { version: string };
   const branch = gitBranch(root);
   const where = `${root}${branch ? ` (branch ${branch})` : ""}`;
@@ -55,12 +55,12 @@ export async function runMcp(root: string) {
       inputSchema: {},
     },
     async () => {
-      const { info, local } = await client.server();
+      const { info } = await client.server();
       await client.hello(ownThread());
       const lines = [
         viewerLine(info.url),
         `Root: ${root}`,
-        `Server: pid ${info.pid}${local ? " (inside this MCP process; it stops when the session ends)" : ""}`,
+        `Server: pid ${info.pid}${client.owns(info) ? " (started by this session; it stops when the session ends)" : ""}`,
       ];
       const others = (await listServers(root)).filter((w) => !w.current);
       if (others.length) {

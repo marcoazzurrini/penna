@@ -6,7 +6,8 @@ import { after, before, test } from "node:test";
 import type { Browser } from "playwright-core";
 import { WebSocket } from "ws";
 import net from "node:net";
-import { ExecClient } from "../src/server/client.ts";
+import { execFileSync, spawn } from "node:child_process";
+import { ExecClient, findServer } from "../src/server/client.ts";
 import { Headless } from "../src/server/headless.ts";
 import { indexDoc } from "../src/shared/tree.ts";
 import { pkgPath } from "../src/server/paths.ts";
@@ -93,6 +94,57 @@ test("two starts at the same moment give one server", async () => {
     await client.close();
   } finally {
     for (const s of started) await s.close();
+  }
+});
+
+test("an agent session gets a viewer in a process of its own, which stops with the session", async () => {
+  // T3 Code lists a chat's local servers, and skips one that runs in the agent's own
+  // process group. A viewer inside the MCP process is in that group.
+  const waitFor = async <T>(what: () => Promise<T | null | false>, ms = 15_000) => {
+    for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+      const v = await what();
+      if (v) return v;
+    }
+    throw new Error("Timed out.");
+  };
+  const group = (pid: number) => execFileSync("ps", ["-o", "pgid=", "-p", String(pid)]).toString().trim();
+  const session = (root: string) => {
+    fs.mkdirSync(path.join(root, ".penna"));
+    const env = { ...process.env, PENNA_CACHE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), "penna-cache-")) };
+    return spawn(process.execPath, [pkgPath("src", "cli.ts"), "mcp"], { cwd: root, env, stdio: ["pipe", "ignore", "ignore"] });
+  };
+
+  const started: { root: string; mcp: ReturnType<typeof session> }[] = [];
+  const start = (root: string) => {
+    const mcp = session(root);
+    started.push({ root, mcp });
+    return mcp;
+  };
+  // The test must also pass outside T3 Code, where no thread id is set.
+  delete process.env.T3CODE_THREAD_ID;
+  try {
+    // The session ends in the normal way.
+    let root = newRoot();
+    let mcp = start(root);
+    let info = await waitFor(() => findServer(root));
+    assert.notEqual(info.pid, mcp.pid);
+    assert.notEqual(group(info.pid), group(mcp.pid!));
+    mcp.stdin.end();
+    await waitFor(async () => !(await findServer(root)));
+
+    // The session is killed and cannot stop its viewer itself.
+    root = newRoot();
+    mcp = start(root);
+    info = await waitFor(() => findServer(root));
+    mcp.kill("SIGKILL");
+    await waitFor(async () => !(await findServer(root)));
+  } finally {
+    // A failed check must not leave processes that keep the test run open.
+    for (const { root, mcp } of started) {
+      mcp.kill("SIGKILL");
+      const left = await findServer(root);
+      if (left) process.kill(left.pid, "SIGKILL");
+    }
   }
 });
 
