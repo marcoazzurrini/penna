@@ -5,7 +5,7 @@ import path from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { cleanComments, formatComments } from "../shared/comments.ts";
 import { indexDoc } from "../shared/tree.ts";
-import { sendToThread, validThread } from "./chat.ts";
+import { loadThreads, saveThreads, sendToThread, validThread, type Threads } from "./chat.ts";
 import { Executor, type ExecRequest, type ExecResult } from "./execute.ts";
 import { fontsCss } from "./fonts.ts";
 import { Headless } from "./headless.ts";
@@ -121,18 +121,22 @@ export async function startServer(root: string, preferredPort = defaultPort(root
   // Viewer comments go to the agent that last edited the design, or else to the one that
   // last called. Only agents inside T3 Code send a thread id.
   const chat = { send: sendToThread };
-  let editedBy: string | null = null;
-  let calledBy: string | null = null;
+  const threads = loadThreads(root);
+  const note = (key: keyof Threads, thread: unknown) => {
+    if (!validThread(thread) || threads[key] === thread) return;
+    threads[key] = thread;
+    saveThreads(root, threads);
+  };
   const exec = (req: ExecRequest) => {
-    if (validThread(req.thread)) calledBy = req.thread;
+    note("calledBy", req.thread);
     return executor.run(req);
   };
 
   async function sendComments(input: unknown): Promise<{ ok: boolean; error?: string }> {
     const comments = cleanComments(input);
     if (!comments.length) return { ok: false, error: "There is no comment to send." };
-    const thread = editedBy ?? calledBy;
-    if (!thread) return { ok: false, error: "No T3 Code agent has used this canvas since it started. Copy the comments instead." };
+    const thread = threads.editedBy ?? threads.calledBy;
+    if (!thread) return { ok: false, error: "No T3 Code agent has used this canvas yet. Copy the comments instead." };
     const doc = store.get();
     try {
       await chat.send(thread, formatComments(doc, indexDoc(doc), comments));
@@ -161,7 +165,7 @@ export async function startServer(root: string, preferredPort = defaultPort(root
   };
   executor.onCommit = (page, req) => {
     focus = page;
-    if (validThread(req.thread)) editedBy = req.thread;
+    note("editedBy", req.thread);
   };
 
   const server = http.createServer(async (req, res) => {
