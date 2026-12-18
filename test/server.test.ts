@@ -114,21 +114,38 @@ test("an agent session gets a viewer in a process of its own, which stops with t
     return spawn(process.execPath, [pkgPath("src", "cli.ts"), "mcp"], { cwd: root, env, stdio: ["pipe", "ignore", "ignore"] });
   };
 
-  // The session ends in the normal way.
-  let root = newRoot();
-  let mcp = session(root);
-  let info = await waitFor(() => findServer(root));
-  assert.notEqual(info.pid, mcp.pid);
-  assert.notEqual(group(info.pid), group(mcp.pid!));
-  mcp.stdin.end();
-  await waitFor(async () => !(await findServer(root)));
+  const started: { root: string; mcp: ReturnType<typeof session> }[] = [];
+  const start = (root: string) => {
+    const mcp = session(root);
+    started.push({ root, mcp });
+    return mcp;
+  };
+  // The test must also pass outside T3 Code, where no thread id is set.
+  delete process.env.T3CODE_THREAD_ID;
+  try {
+    // The session ends in the normal way.
+    let root = newRoot();
+    let mcp = start(root);
+    let info = await waitFor(() => findServer(root));
+    assert.notEqual(info.pid, mcp.pid);
+    assert.notEqual(group(info.pid), group(mcp.pid!));
+    mcp.stdin.end();
+    await waitFor(async () => !(await findServer(root)));
 
-  // The session is killed and cannot stop its viewer itself.
-  root = newRoot();
-  mcp = session(root);
-  info = await waitFor(() => findServer(root));
-  mcp.kill("SIGKILL");
-  await waitFor(async () => !(await findServer(root)));
+    // The session is killed and cannot stop its viewer itself.
+    root = newRoot();
+    mcp = start(root);
+    info = await waitFor(() => findServer(root));
+    mcp.kill("SIGKILL");
+    await waitFor(async () => !(await findServer(root)));
+  } finally {
+    // A failed check must not leave processes that keep the test run open.
+    for (const { root, mcp } of started) {
+      mcp.kill("SIGKILL");
+      const left = await findServer(root);
+      if (left) process.kill(left.pid, "SIGKILL");
+    }
+  }
 });
 
 test("viewers are told about broken files", async () => {

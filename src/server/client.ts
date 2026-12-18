@@ -148,10 +148,13 @@ export class ExecClient {
     return { ...((await res.json()) as WireResult), info };
   }
 
-  /** Tell the server which T3 Code thread this session runs in, so comments reach it before its first edit. */
+  /**
+   * Start the project's server if none runs, and tell it which T3 Code thread this
+   * session runs in, so comments reach it before its first edit.
+   */
   async hello(thread: string | undefined) {
-    if (!thread) return;
     const { info, local } = await this.server();
+    if (!thread) return;
     if (local) return local.hello(thread);
     // A server from an older version has no such route. Comments then wait for the first call.
     await fetch(info.url + "/api/hello", {
