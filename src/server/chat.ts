@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +16,43 @@ export function ownThread(): string | undefined {
 /** A thread id is passed to a command, so it must not read as a flag or hold anything odd. */
 export function validThread(id: unknown): id is string {
   return typeof id === "string" && /^[A-Za-z0-9][\w.:-]{0,127}$/.test(id);
+}
+
+/** The agents that used a project's canvas. */
+export interface Threads {
+  /** The thread that last changed the design. */
+  editedBy: string | null;
+  /** The thread that last called at all. */
+  calledBy: string | null;
+}
+
+/**
+ * Where a project's threads are kept. The server stops with the agent session that
+ * started it, and a new one must still know where comments go. The file is outside the
+ * project, so it never shows up in git.
+ */
+function threadsFile(root: string): string {
+  const dir = process.env.PENNA_CACHE_DIR ?? path.join(os.homedir(), ".cache", "penna");
+  return path.join(dir, "threads", crypto.createHash("sha256").update(root).digest("hex").slice(0, 16) + ".json");
+}
+
+export function loadThreads(root: string): Threads {
+  try {
+    const saved = JSON.parse(fs.readFileSync(threadsFile(root), "utf8")) as Partial<Threads>;
+    return { editedBy: validThread(saved.editedBy) ? saved.editedBy : null, calledBy: validThread(saved.calledBy) ? saved.calledBy : null };
+  } catch {
+    return { editedBy: null, calledBy: null };
+  }
+}
+
+export function saveThreads(root: string, threads: Threads) {
+  try {
+    const file = threadsFile(root);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(threads));
+  } catch {
+    // Comments still work until the server stops.
+  }
 }
 
 function t3Cli(): string {
