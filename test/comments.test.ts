@@ -118,6 +118,31 @@ test("a restarted server still knows where comments go", async () => {
   assert.equal(sent[0].thread, "thread-editor");
 });
 
+test("a session that just started gets the comments before its first edit", async () => {
+  // A new agent session opens the canvas and the user comments at once. The thread of
+  // an earlier session must not get them.
+  const comment = { t: "comments", comments: [{ page: "demo", top: ids.Home, ids: [ids.Title], text: "Hi" }] };
+  sent = [];
+  server.hello("thread-new");
+  assert.deepEqual(await viewerSend(comment), { t: "commented", ok: true });
+  assert.equal(sent[0].thread, "thread-new");
+
+  // A session whose server runs in another process says it over HTTP, with the token.
+  const hello = (token: string) =>
+    fetch(server.info.url + "/api/hello", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ thread: "thread-http" }),
+    });
+  assert.equal((await hello("wrong")).status, 403);
+  assert.equal((await hello(server.info.token)).status, 200);
+  sent = [];
+  assert.deepEqual(await viewerSend(comment), { t: "commented", ok: true });
+  assert.equal(sent[0].thread, "thread-http");
+  // The later tests expect the first agent again.
+  server.hello("thread-editor");
+});
+
 test("a layer name cannot break out of its line in the message", () => {
   const doc = server.store.get();
   const copy = structuredClone(doc);

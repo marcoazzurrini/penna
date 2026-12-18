@@ -69,6 +69,8 @@ export interface PennaServer {
   info: ServerInfo;
   store: Store;
   exec(req: ExecRequest): Promise<ExecResult>;
+  /** An agent session says which T3 Code thread it runs in, before its first call. */
+  hello(thread: unknown): void;
   /** Where viewer comments go. Tests replace `send`. */
   chat: { send(thread: string, text: string): Promise<void> };
   close(): Promise<void>;
@@ -123,13 +125,20 @@ export async function startServer(root: string, preferredPort = defaultPort(root
   const chat = { send: sendToThread };
   const threads = loadThreads(root);
   const note = (key: keyof Threads, thread: unknown) => {
-    if (!validThread(thread) || threads[key] === thread) return;
+    if ((thread !== null && !validThread(thread)) || threads[key] === thread) return;
     threads[key] = thread;
     saveThreads(root, threads);
   };
   const exec = (req: ExecRequest) => {
     note("calledBy", req.thread);
     return executor.run(req);
+  };
+  // A session that just started is the one the user talks to, also before it edits. A
+  // thread saved by an earlier session must not keep the comments.
+  const hello = (thread: unknown) => {
+    if (!validThread(thread)) return;
+    if (threads.editedBy !== thread) note("editedBy", null);
+    note("calledBy", thread);
   };
 
   async function sendComments(input: unknown): Promise<{ ok: boolean; error?: string }> {
@@ -190,6 +199,12 @@ export async function startServer(root: string, preferredPort = defaultPort(root
       if (!String(req.headers["content-type"] ?? "").startsWith("application/json")) return deny(res, 415, "Send application/json.");
       const body = JSON.parse(await readBody(req)) as ExecRequest;
       return json(res, toWire(await exec(body)));
+    }
+    if (p === "/api/hello") {
+      if (req.method !== "POST") return deny(res, 405, "Use POST.");
+      if (!originOk(req) || !tokenOk(req)) return deny(res, 403, "Missing or wrong token.");
+      hello((JSON.parse(await readBody(req)) as { thread?: unknown }).thread);
+      return json(res, { ok: true });
     }
     if (p === "/fonts.css") {
       const families = (u.searchParams.get("f") ?? "").split("|").filter(Boolean);
@@ -268,7 +283,7 @@ export async function startServer(root: string, preferredPort = defaultPort(root
     server.closeAllConnections();
     await new Promise((r) => server.close(r));
   };
-  return { info, store, exec, chat, close };
+  return { info, store, exec, hello, chat, close };
 }
 
 function listen(server: http.Server, port: number, root: string, tries = 20): Promise<number> {

@@ -72,6 +72,8 @@ async function main() {
         return null;
       });
       if (!server) return;
+      // Started by an agent: comments go to its chat, also before its first edit.
+      server.hello(ownThread());
       if (!quiet) {
         console.log(`penna  ${server.info.url}`);
         console.log(`       ${path.relative(process.cwd(), server.store.dir) || ".penna"}/ · ${server.store.get().pages.length} page(s)`);
