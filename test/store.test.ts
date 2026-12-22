@@ -163,3 +163,64 @@ test("the watcher syncs outside edits on its own", async () => {
     store.unwatch();
   }
 });
+
+test("preflight protects external writes even before the watcher fires", () => {
+  const { store, write, file } = setup();
+  store.commit(docOf({ a: [frame("x")] }));
+  const rev = store.rev;
+  write("pages/a.json", "<<<<<<< HEAD");
+  assert.throws(() => store.commit(docOf({ a: [frame("y")] })), /changed on disk/);
+  assert.equal(store.undo(), false);
+  assert.equal(fs.readFileSync(file("pages/a.json"), "utf8"), "<<<<<<< HEAD");
+  assert.equal(store.rev, rev);
+});
+
+test("a second failed rename rolls back the first file, history and cache", (t) => {
+  const { store, file } = setup();
+  store.commit(docOf({ a: [frame("x")] }));
+  const old = store.get();
+  const rename = fs.renameSync;
+  let calls = 0;
+  t.mock.method(fs, "renameSync", (src: string, dest: string) => {
+    if (++calls === 2) throw new Error("disk full");
+    rename(src, dest);
+  });
+  assert.throws(() => store.commit(docOf({ a: [frame("y")], b: [frame("z")] })), /disk full/);
+  assert.equal(store.get(), old);
+  assert.equal(store.rev, 1);
+  assert.equal(fs.existsSync(file("pages/b.json")), false);
+  assert.deepEqual(new Store(store.root).get(), old);
+  assert.equal(store.undo(), true);
+});
+
+test("unsupported versions and ambiguous ids cannot be rewritten", () => {
+  const { store, write, file } = setup();
+  write("pages/a.json", { version: 3, children: [] });
+  write("pages/b.json", { children: [frame("dup")] });
+  write("pages/c.json", { children: [frame("dup")] });
+  store.get();
+  assert.match(store.problems().join(" "), /unsupported version 3/);
+  assert.throws(() => store.commit(docOf({ b: [] })), /Duplicate id.*b.json.*c.json/);
+  write("pages/c.json", { children: [frame("fixed")] });
+  store.sync();
+  assert.throws(() => store.commit(docOf({ a: [] })), /broken/);
+  assert.equal(JSON.parse(fs.readFileSync(file("pages/a.json"), "utf8")).version, 3);
+  assert.throws(() => store.commit(docOf({ b: [frame("b")] })), /Duplicate id/);
+});
+
+test("an interrupted multi-file save requires review before reopening", () => {
+  const { store, file } = setup();
+  fs.mkdirSync(file(".penna-save-test"));
+  assert.throws(() => store.get(), /Interrupted save/);
+});
+
+test("undo restores an empty page with no children property", () => {
+  const { store, write, file } = setup();
+  write("pages/a.json", { name: "a" });
+  store.get();
+  store.commit(docOf({ a: [frame("a1")] }));
+  assert.equal(store.undo(), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file("pages/a.json"), "utf8")), { name: "a" });
+  assert.equal(store.redo(), true);
+  assert.equal(store.get().pages[0].children[0].id, "a1");
+});

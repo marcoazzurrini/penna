@@ -85,8 +85,10 @@ async function mount(doc: PennaDoc, css: string | null, nodeId: string): Promise
   return stage;
 }
 
-async function render(doc: PennaDoc, css: string | null, nodeId: string, scale?: number) {
+async function render(doc: PennaDoc, css: string | null, nodeId: string, scale?: number, check = false) {
   const stage = await mount(doc, css, nodeId);
+  // Check geometry before applying the screenshot's display scale.
+  const report = check ? measure(stage) : undefined;
   const r = stage.getBoundingClientRect();
   const s = scale ?? Math.min(1, MAX_SIDE / Math.max(r.width, r.height, 1));
   if (s !== 1) {
@@ -94,7 +96,7 @@ async function render(doc: PennaDoc, css: string | null, nodeId: string, scale?:
     await nextFrame();
   }
   const out = stage.getBoundingClientRect();
-  return { width: Math.round(out.width), height: Math.round(out.height), scale: s };
+  return { width: Math.round(out.width), height: Math.round(out.height), scale: s, report };
 }
 
 interface Rect {
@@ -105,7 +107,10 @@ interface Rect {
 }
 
 async function layout(doc: PennaDoc, css: string | null, nodeId: string) {
-  const stage = await mount(doc, css, nodeId);
+  return measure(await mount(doc, css, nodeId));
+}
+
+function measure(stage: HTMLElement) {
   const root = stage.firstElementChild as HTMLElement | null;
   if (!root) return { width: 0, height: 0, nodes: [], problems: ["Node is hidden or empty."] };
   const origin = root.getBoundingClientRect();

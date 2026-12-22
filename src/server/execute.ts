@@ -1,9 +1,13 @@
-import vm from "node:vm";
+import { createHash } from "node:crypto";
 import type { FilmReport } from "../shared/motion.ts";
 import type { LayoutReport, Renderer } from "./headless.ts";
-import { Icons } from "./icons.ts";
+import { Conflict, RecoveryRequired } from "./files.ts";
+import { Metrics } from "./metrics.ts";
+import { Snippets } from "./snippets.ts";
+import { formatError, unpack } from "./snippet-protocol.ts";
 import { randomId } from "./normalize.ts";
-import { Session, type FilmJob } from "./session.ts";
+import { RunOutput, type FilmJob } from "./session.ts";
+import { WorkDoc } from "./workdoc.ts";
 import type { Store } from "./store.ts";
 
 export interface Edit {
@@ -14,6 +18,9 @@ export interface Edit {
 
 export interface ExecRequest {
   code?: string;
+  expectedRevision?: number;
+  sessionId?: string;
+  requestId?: string;
   editId?: string;
   edits?: Edit[];
   /** The T3 Code thread of the agent that makes the call, so viewer comments can reach it. */
@@ -28,6 +35,11 @@ export interface Shot {
 
 export interface ExecResult {
   ok: boolean;
+  outcome: "committed" | "unchanged" | "rejected" | "conflict" | "recovery";
+  revision: number;
+  verification?: { kind: string; id: string; error?: string }[];
+  truncated?: boolean;
+  replayed?: boolean;
   /** Print output, created ids, warnings, and errors, ready to show the agent. */
   text: string;
   editId?: string;
@@ -41,155 +53,196 @@ const TOTAL_LIMIT = 60_000;
 
 /**
  * Runs agent snippets against a working copy of the document and commits on success.
- * Calls run one at a time, in the order they arrive: each sees the result of the one
- * before, so concurrent callers cannot overwrite each other's work.
+ * Evaluate and commit in order. Verification uses a snapshot outside the writer.
  */
 export class Executor {
-  private failed = new Map<string, string>();
-  /** Globals assigned by snippets persist here between calls. */
-  private ctx = vm.createContext({});
+  private failed = new Map<string, { owner: string; code: string }>();
+  private receipts = new Map<string, { digest: string; result: Promise<ExecResult>; expiry: number }>();
+  private metrics: Metrics;
   private queue: Promise<unknown> = Promise.resolve();
-  /** Called just before a change is committed, with the page the snippet worked on. */
+  /** Called after a successful change, with the page the snippet worked on. */
   onCommit?: (page: string, req: ExecRequest) => void;
   /** Time limits in ms. Tests shorten them. */
   limits = { sync: SYNC_LIMIT, total: TOTAL_LIMIT };
 
   private store: Store;
   private renderer: Renderer;
-  private icons: Icons;
+  private snippets: Snippets;
   private url: () => string;
 
-  constructor(store: Store, renderer: Renderer, iconDir: string, url: () => string) {
+  constructor(store: Store, renderer: Renderer, iconDir: string, url: () => string, metrics = new Metrics()) {
+    this.metrics = metrics;
     this.store = store;
     this.renderer = renderer;
-    this.icons = new Icons(iconDir);
+    this.snippets = new Snippets(iconDir, renderer, metrics);
     this.url = url;
   }
 
-  run(req: ExecRequest): Promise<ExecResult> {
-    const result = this.queue.then(() => this.runNow(req));
-    this.queue = result.catch(() => {});
+  /** Deduplicate retries within one server session without retaining image buffers. */
+  async run(req: ExecRequest): Promise<ExecResult> {
+    if (!req.requestId) return this.enqueue(req);
+    const key = JSON.stringify([req.sessionId ?? req.thread, req.requestId]);
+    const digest = createHash("sha256").update(JSON.stringify([req.code, req.editId, req.edits, req.expectedRevision])).digest("hex");
+    const now = Date.now();
+    for (const [k, item] of this.receipts) if (item.expiry <= now) this.receipts.delete(k);
+    const existing = this.receipts.get(key);
+    if (existing) {
+      if (existing.digest !== digest) {
+        return { ok: false, outcome: "rejected", revision: this.store.rev, text: "requestId already used for a different request.", shots: [] };
+      }
+      this.metrics.add("replays");
+      return existing.result;
+    }
+    if (this.receipts.size >= 128) {
+      const oldest = [...this.receipts].find(([, v]) => Number.isFinite(v.expiry));
+      if (!oldest) return { ok: false, outcome: "rejected", revision: this.store.rev, text: "Too many pending requests.", shots: [] };
+      this.receipts.delete(oldest[0]);
+    }
+    const result = this.enqueue(req);
+    const item = { digest, expiry: Infinity, result: result.then((r): ExecResult => {
+      item.expiry = Date.now() + 10 * 60_000;
+      const note = r.shots.length ? " Images omitted. Request verification separately." : "";
+      return { ...r, shots: [], replayed: true, text: r.text + "\nPrevious result." + note };
+    }, (): ExecResult => {
+      item.expiry = Date.now() + 10 * 60_000;
+      return { ok: false, outcome: "recovery", revision: this.store.rev, text: "Outcome unknown. Inspect the design before retrying.", shots: [] };
+    }) };
+    this.receipts.set(key, item);
     return result;
   }
 
-  private async runNow(req: ExecRequest): Promise<ExecResult> {
+  private enqueue(req: ExecRequest): Promise<ExecResult> {
+    const start = performance.now();
+    const write = this.queue.then(() => {
+      this.metrics.elapsed("queue", start);
+      return this.runNow(req);
+    });
+    this.queue = write.then(() => {}, () => {});
+    // Only evaluation and commit hold the writer. Each render keeps its own snapshot.
+    return write.then(async (result) => {
+      const r = typeof result === "function" ? await result() : result;
+      this.metrics.add(r.outcome);
+      if (r.truncated) this.metrics.add("truncated");
+      return r;
+    }).finally(() => this.metrics.elapsed("total", start));
+  }
+
+  private async runNow(req: ExecRequest): Promise<ExecResult | (() => Promise<ExecResult>)> {
+    const base = this.store.rev;
+    const rejected = { ok: false, outcome: "rejected", revision: base, shots: [] } as const;
+    if (req.expectedRevision !== undefined && req.expectedRevision !== base) {
+      return { ...rejected, shots: [], outcome: "conflict", text: "Revision changed. Read the current design before editing." };
+    }
+    const key = req.sessionId ?? req.thread ?? "";
     let code = req.code ?? "";
     if (req.editId) {
       const prev = this.failed.get(req.editId);
-      if (prev === undefined) {
-        return { ok: false, text: `Unknown editId "${req.editId}". Send the full snippet as code instead.`, shots: [] };
+      if (!prev || prev.owner !== key) {
+        return { ...rejected, text: `Unknown editId "${req.editId}". Send the full snippet as code instead.`, shots: [] };
       }
-      code = prev;
+      code = prev.code;
       for (const e of req.edits ?? []) {
-        if (!e.find) return this.fail(req.editId, code, "Edit failed: find is empty.");
+        if (!e.find) return this.fail(req, code, "Edit failed: find is empty.");
         const count = code.split(e.find).length - 1;
-        if (count === 0) return this.fail(req.editId, code, `Edit failed: text not found: ${JSON.stringify(e.find.slice(0, 80))}`);
-        if (count > 1 && !e.all) return this.fail(req.editId, code, `Edit failed: text found ${count} times; make it unique or set all:true: ${JSON.stringify(e.find.slice(0, 80))}`);
+        if (count === 0) return this.fail(req, code, `Edit failed: text not found: ${JSON.stringify(e.find.slice(0, 80))}`);
+        if (count > 1 && !e.all) return this.fail(req, code, `Edit failed: text found ${count} times; make it unique or set all:true: ${JSON.stringify(e.find.slice(0, 80))}`);
         code = e.all ? code.split(e.find).join(e.replace) : code.replace(e.find, () => e.replace);
       }
     }
-    if (!code.trim()) return { ok: false, text: "Empty snippet.", shots: [] };
+    if (!code.trim()) return { ...rejected, text: "Empty snippet.", shots: [] };
 
-    const session = new Session(this.store, this.icons, this.renderer);
+    const previous = this.store.get();
+    let snapshot = previous;
+    let page: string;
+    let committed = false;
+    const output = new RunOutput();
     try {
-      await this.evaluate(code, session);
-      if (process.env.PENNA_VERIFY_INDEX) session.work.verify();
-      session.checkTriggers();
-      if (session.changed) {
-        this.onCommit?.(session.work.pageId, req);
-        this.store.commit(session.doc, session.work.touched);
+      const start = performance.now();
+      const result = await this.snippets.evaluate(this.store, key, code, this.limits)
+        .finally(() => this.metrics.elapsed("evaluate", start));
+      Object.assign(output, result.output);
+      for (const [name, count] of Object.entries(output.operations)) this.metrics.operation(name, count);
+      if (result.error !== undefined) throw new Error(result.error);
+      page = result.page;
+      if (result.edit) {
+        const doc = unpack(result.edit, previous);
+        const touched = new Set(doc.pages.filter((p, i) => p !== previous.pages[i]).map((p) => p.id));
+        const start = performance.now();
+        try { committed = this.store.commit(doc, touched, base, page); }
+        finally { this.metrics.elapsed("commit", start); }
+        if (committed) snapshot = this.store.get();
       }
     } catch (err) {
+      if (err instanceof RecoveryRequired || err instanceof Conflict) {
+        return { ...rejected, shots: [], outcome: err instanceof Conflict ? "conflict" : "recovery", text: err.message };
+      }
       let message = formatError(err);
       if (message.startsWith("ReferenceError")) message += ". Globals are listed in the penna skill (read_skill tool, or `penna skill`).";
-      return this.fail(req.editId, code, message, session);
-    } finally {
-      session.close();
+      return this.fail(req, code, message, output);
     }
+    if (committed) this.onCommit?.(page, req);
+    const revision = committed ? this.store.rev : base;
     if (req.editId) this.failed.delete(req.editId);
-    for (const p of this.store.problems()) session.warn(p);
+    for (const p of this.store.problems()) output.warn(p);
+    return () => this.verify(output, new WorkDoc(snapshot, page), committed, revision);
+  }
 
+  close() {
+    this.snippets.close();
+  }
+
+  private async verify(output: RunOutput, snapshot: WorkDoc, committed: boolean, revision: number): Promise<ExecResult> {
     const shots: Shot[] = [];
-    if (session.shotJobs.length || session.checkJobs.length || session.filmJobs.length) {
-      const doc = session.doc;
+    const verification: NonNullable<ExecResult["verification"]> = [];
+    const start = performance.now();
+    const doc = snapshot.doc;
+    const job = async (kind: string, id: string, run: () => Promise<void>) => {
       try {
-        for (const job of session.shotJobs) {
-          for (const id of job.ids) {
-            const png = await this.renderer.screenshot(doc, session.work, id, job.scale);
-            shots.push({ id, name: session.nameOf(id), png });
-          }
-        }
-        for (const id of session.checkJobs) {
-          const report = await this.renderer.layout(doc, session.work, id);
-          session.print(formatProblems(session.nameOf(id), report));
-        }
-        for (const job of session.filmJobs) {
-          const name = session.nameOf(job.req.target);
-          const { report, png } = await this.renderer.film(doc, session.work, job.req, job.image);
-          if (png) shots.push({ id: job.req.target, name: `filmstrip of ${name}`, png });
-          session.print(formatFilm(name, job, report));
-        }
+        if (performance.now() - start > 60_000) throw new Error("Verification budget exhausted.");
+        await run();
+        verification.push({ kind, id });
       } catch (err) {
-        session.warn(`Rendering failed: ${(err as Error).message}`);
+        const error = formatError(err);
+        verification.push({ kind, id, error });
+        this.metrics.add("verificationFailed");
+        output.warn(`Rendering failed: ${error} (${kind} ${id}).${committed ? " Edit already saved." : ""}`);
       }
-    }
-    return { ok: true, text: session.summary(this.url()), shots };
-  }
-
-  /**
-   * Run the snippet to its end. Rejects if it throws, loops before its first `await`,
-   * or does not finish in time, for example because it waits on a promise that never
-   * settles.
-   *
-   * One case is out of reach: an endless loop after an `await` holds the event loop, so
-   * no timer can fire. Node can stop such code (a vm context with its own microtask
-   * queue puts it under the time limit), but stopping a promise job aborts the whole
-   * process when async hooks are on, which Playwright turns on in Node 22. Stopping it
-   * safely needs the snippet to run in a worker thread.
-   */
-  private evaluate(code: string, session: Session): Promise<void> {
-    const { sync, total } = this.limits;
-    let timer: NodeJS.Timeout;
-    return new Promise<void>((resolve, reject) => {
-      timer = setTimeout(
-        () => reject(new Error(`The snippet did not finish within ${total / 1000} s. It may be waiting on a promise that never settles.`)),
-        total,
-      );
-      // The API is passed as arguments, so each run keeps its own functions for as long
-      // as its code lives. `page` is a global getter, so it follows Page(name).
-      const api = session.api();
-      Object.defineProperties(this.ctx, {
-        page: { get: () => session.work.pageId, configurable: true, enumerable: true },
-        __pennaApi: { value: Object.values(api), configurable: true },
+    };
+    const layouts = new Map<string, LayoutReport>();
+    for (const { ids, scale } of output.shotJobs) {
+      for (const id of ids) await job("Screenshot", id, async () => {
+        const collect = output.checkJobs.includes(id) && !layouts.has(id);
+        const png = await this.renderer.screenshot(doc, snapshot, id, scale, collect ? (r) => layouts.set(id, r) : undefined);
+        shots.push({ id, name: snapshot.nameOf(id), png });
       });
-      const source = `(function (${Object.keys(api).join(", ")}) { return (async () => {\n${code}\n})(); })(...__pennaApi)`;
-      const script = new vm.Script(source, { filename: "snippet.js", lineOffset: -1 });
-      (script.runInContext(this.ctx, { timeout: sync }) as Promise<unknown>).then(() => resolve(), reject);
-    }).finally(() => clearTimeout(timer));
+    }
+    for (const id of output.checkJobs) await job("Check", id, async () => {
+      const report = layouts.get(id) ?? await this.renderer.layout(doc, snapshot, id);
+      output.print(formatProblems(snapshot.nameOf(id), report));
+    });
+    for (const film of output.filmJobs) await job(film.image ? "Filmstrip" : "Motion", film.req.target, async () => {
+      const name = snapshot.nameOf(film.req.target);
+      const { report, png } = await this.renderer.film(doc, snapshot, film.req, film.image);
+      if (png) shots.push({ id: film.req.target, name: `filmstrip of ${name}`, png });
+      output.print(formatFilm(name, film, report));
+    });
+    if (verification.length) this.metrics.elapsed("verify", start);
+    return { ok: true, outcome: committed ? "committed" : "unchanged", revision, verification, truncated: output.truncated, text: output.summary(this.url(), committed), shots };
   }
 
-  private fail(editId: string | undefined, code: string, message: string, session?: Session): ExecResult {
-    const id = editId ?? randomId(6);
-    this.failed.set(id, code);
+  private fail(req: ExecRequest, code: string, message: string, output?: RunOutput): ExecResult {
+    const id = req.editId ?? randomId(8);
+    this.failed.set(id, { owner: req.sessionId ?? req.thread ?? "", code });
     if (this.failed.size > 50) this.failed.delete(this.failed.keys().next().value!);
-    const out = session?.outputLines.length ? "\nOutput before the error:\n" + session.outputLines.join("\n") : "";
+    const out = output?.outputLines.length ? "\nOutput before the error:\n" + output.outputLines.join("\n") : "";
     return {
       ok: false,
+      outcome: "rejected", revision: this.store.rev, truncated: output?.truncated,
       editId: id,
-      text: `Error: ${message}\nNothing was changed. Fix it by calling execute with editId "${id}" and edits.${out}`,
+      text: `Error: ${message}\nNo design changes saved. Fix it by calling execute with editId "${id}" and edits.${out}`,
       shots: [],
     };
   }
-}
-
-function formatError(err: unknown): string {
-  // Errors thrown by snippet code come from the sandbox realm, so instanceof Error fails.
-  if (!err || typeof err !== "object" || !("message" in err)) return String(err);
-  const e = err as { message: string; name?: string; stack?: string; code?: string };
-  if (e.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") return `The snippet ran for too long (${e.message.match(/\d+ms/)?.[0] ?? "time limit"}). Look for a loop that never ends.`;
-  const m = e.stack?.match(/snippet\.js:(\d+)/);
-  const prefix = e.name && e.name !== "Error" ? e.name + ": " : "";
-  return prefix + e.message + (m ? ` (line ${m[1]})` : "");
 }
 
 function formatFilm(name: string, job: FilmJob, r: FilmReport): string {

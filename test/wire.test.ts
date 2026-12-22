@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { before, test } from "node:test";
+import { afterEach, before, test } from "node:test";
 import { Executor } from "../src/server/execute.ts";
 import { Headless } from "../src/server/headless.ts";
 import { resolveDep } from "../src/server/paths.ts";
@@ -12,6 +12,8 @@ import { Wire } from "../src/server/wire.ts";
 import type { DocMessage } from "../src/shared/wire.ts";
 
 let tailwind: Tailwind;
+let exec: Executor;
+afterEach(() => exec?.close());
 before(async () => {
   tailwind = await Tailwind.create();
 });
@@ -20,7 +22,7 @@ before(async () => {
 function setup() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "penna-wire-"));
   const store = new Store(root);
-  const exec = new Executor(store, new Headless(() => ""), path.join(resolveDep("lucide-static"), "icons"), () => "http://localhost:0");
+  exec = new Executor(store, new Headless(() => ""), path.join(resolveDep("lucide-static"), "icons"), () => "http://localhost:0");
   const wire = new Wire("test", tailwind);
   wire.update(store.get(), store.rev);
   const sent: DocMessage[] = [];
@@ -86,4 +88,14 @@ test("a full message has every node and the stylesheet", async () => {
   assert.equal(msg.full, true);
   assert.deepEqual(names(msg), ["A", "B"]);
   assert.match(msg.css ?? "", /\.flex/);
+});
+
+test("classes inside replacement children and spans are compiled on cold load", async () => {
+  const { run } = setup();
+  const r = await run(`
+    const c = Insert(page, {component:true, children:[{name:"Box"}]})
+    Insert(page, {ref:c, overrides:{Box:{children:[{class:"w-[812px]",spans:[{class:"h-[739px]",text:"ok"}]}]}}})
+  `);
+  assert.match(r.css!, /width: 812px/);
+  assert.match(r.css!, /height: 739px/);
 });

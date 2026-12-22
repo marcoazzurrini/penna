@@ -14,7 +14,8 @@ export async function findServer(root: string): Promise<ServerInfo | null> {
     return null;
   }
   try {
-    const res = await fetch(info.url + "/api/ping", { signal: AbortSignal.timeout(1500) });
+    if (!Number.isInteger(info.port) || info.port < 1 || info.port > 65535 || info.url !== `http://localhost:${info.port}` || info.root !== root) return null;
+    const res = await fetch(info.url + "/api/ping", { redirect: "error", signal: AbortSignal.timeout(1500) });
     const body = (await res.json()) as { root: string; branch?: string | null };
     // The branch can change while the server runs, so prefer the live answer.
     return body.root === root ? { ...info, branch: body.branch ?? info.branch ?? null } : null;
@@ -111,6 +112,7 @@ export class ExecClient {
     if (local) return { ...toWire(await local.exec(req)), info };
     const res = await fetch(info.url + "/api/exec", {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/json", authorization: `Bearer ${info.token}` },
       body: JSON.stringify(req),
       // A little longer than the server allows a snippet and its screenshots.

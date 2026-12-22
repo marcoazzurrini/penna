@@ -13,6 +13,8 @@ import { pkgPath, resolveDep } from "./paths.ts";
 import { defaultPort, gitBranch, portAllowed, repoName } from "./project.ts";
 import { Store } from "./store.ts";
 import { Tailwind } from "./tailwind.ts";
+import { Dictation } from "./dictation/ears.ts";
+import { Metrics } from "./metrics.ts";
 import { Wire } from "./wire.ts";
 
 const MIME: Record<string, string> = {
@@ -101,21 +103,30 @@ export async function startServer(root: string, preferredPort = defaultPort(root
   const iconDir = path.join(resolveDep("lucide-static"), "icons");
   const project = repoName(root);
   const wire = new Wire(project, await Tailwind.create(), () => gitBranch(root));
-  wire.update(store.get(), store.rev, undefined, store.problems());
+  const dictation = new Dictation();
+  const metrics = new Metrics(process.env.PENNA_STATS === "1" ? root : undefined);
+  if (store.recovery) metrics.add(store.recovery);
 
   let url = "";
   const headless = new Headless(() => url, (doc) => wire.cssFor(doc));
-  const executor = new Executor(store, headless, iconDir, () => url);
+  const executor = new Executor(store, headless, iconDir, () => url, metrics);
 
   const clients = new Set<WebSocket>();
-  let focus: string | null = null;
+  let active: WebSocket | undefined;
 
-  store.on("change", (files: Set<string>) => {
+  store.on("change", (files: Set<string>, focus?: string) => {
+    if (!clients.size) return;
+    const started = performance.now();
     const msg = wire.update(store.get(), store.rev, files, store.problems());
     if (focus) msg.focus = focus;
-    focus = null;
+
     const text = JSON.stringify(msg);
-    for (const ws of clients) ws.send(text);
+    for (const ws of clients) {
+      if (ws.bufferedAmount > 8 * 1024 * 1024) ws.terminate(); // reconnect with a full snapshot
+      else if (ws.readyState === ws.OPEN) ws.send(text);
+    }
+    metrics.add("socketBytes", Buffer.byteLength(text) * clients.size);
+    metrics.elapsed("publish", started);
   });
 
   // Viewer comments go to the agent that last edited the design, or else to the one that
@@ -124,8 +135,10 @@ export async function startServer(root: string, preferredPort = defaultPort(root
   let editedBy: string | null = null;
   let calledBy: string | null = null;
   const exec = (req: ExecRequest) => {
-    if (validThread(req.thread)) calledBy = req.thread;
-    return executor.run(req);
+    return executor.run(req).then((result) => {
+      if (result.ok && validThread(req.thread)) calledBy = req.thread;
+      return result;
+    });
   };
 
   async function sendComments(input: unknown): Promise<{ ok: boolean; error?: string }> {
@@ -160,7 +173,6 @@ export async function startServer(root: string, preferredPort = defaultPort(root
     return given.length === want.length && crypto.timingSafeEqual(given, want);
   };
   executor.onCommit = (page, req) => {
-    focus = page;
     if (validThread(req.thread)) editedBy = req.thread;
   };
 
@@ -175,11 +187,38 @@ export async function startServer(root: string, preferredPort = defaultPort(root
   });
 
   async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
+    res.setHeader("x-content-type-options", "nosniff");
+    res.setHeader("x-frame-options", "DENY");
     if (!hostOk(req)) return deny(res, 421, "Unknown host.");
     const u = new URL(req.url ?? "/", "http://x");
     const p = decodeURIComponent(u.pathname);
 
     if (p === "/api/ping") return json(res, { ok: true, root, project, branch: gitBranch(root), url, pid: process.pid });
+    if (p === "/api/stats") {
+      if (!tokenOk(req) || !originOk(req)) return deny(res, 403, "Missing or wrong token.");
+      if (req.method !== "GET" && req.method !== "POST") return deny(res, 405, "Use GET or POST.");
+      return json(res, metrics.report(req.method === "POST"));
+    }
+    if (p === "/api/dictate") {
+      if (req.method !== "POST") return deny(res, 405, "Use POST.");
+      if (req.headers.origin !== "http://" + req.headers.host) return deny(res, 403, "Use the local viewer.");
+      if (req.headers["content-type"] !== "audio/pcm") return deny(res, 415, "Expected mono PCM.");
+      const size = Number(req.headers["content-length"]);
+      if (!Number.isInteger(size) || size < 6400 || size > 62 * 32000 || size % 2) return deny(res, 400, "Invalid recording length.");
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const start = performance.now();
+      try {
+        const text = await dictation.transcribe(Buffer.concat(chunks));
+        metrics.add("dictations");
+        return json(res, { text });
+      } catch (error) {
+        metrics.add("dictationFailed");
+        return deny(res, 503, (error as Error).message);
+      } finally {
+        metrics.elapsed("dictation", start);
+      }
+    }
     if (p === "/api/exec") {
       if (req.method !== "POST") return deny(res, 405, "Use POST.");
       if (!originOk(req) || !tokenOk(req)) return deny(res, 403, "Missing or wrong token.");
@@ -201,31 +240,59 @@ export async function startServer(root: string, preferredPort = defaultPort(root
     if (p.startsWith("/files/")) {
       // Never serve dotfiles such as .server.json, which holds the exec token.
       if (p.split("/").some((seg) => seg.startsWith("."))) return deny(res, 404, "Not found");
-      return sendFile(res, safeJoin(store.dir, p.slice(7)));
+      const asset = safeJoin(store.dir, p.slice(7));
+      const type = MIME[path.extname(asset).toLowerCase()];
+      if (!asset || !type || !/^(image|font)\//.test(type)) return deny(res, 404, "Not found");
+      if (fs.existsSync(asset) && fs.realpathSync(asset) !== path.join(fs.realpathSync(store.dir), p.slice(7))) return deny(res, 404, "Not found");
+      res.setHeader("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+      return sendFile(res, asset);
     }
     const file = safeJoin(clientDir, p === "/" ? "index.html" : p.slice(1));
     if (file && fs.existsSync(file) && fs.statSync(file).isFile()) return sendFile(res, file);
     return sendFile(res, path.join(clientDir, "index.html"));
   }
 
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
   server.on("upgrade", (req, socket, head) => {
     if (req.url !== "/ws" || !hostOk(req) || !originOk(req)) return socket.destroy();
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws));
   });
   wss.on("connection", (ws: WebSocket) => {
+    ws.on("error", () => ws.terminate());
+    try {
+      if (!clients.size) wire.update(store.get(), store.rev, undefined, store.problems());
+    } catch {
+      ws.close(1011, "Could not render the design.");
+      return;
+    }
     clients.add(ws);
-    ws.send(JSON.stringify(wire.full(store.get(), store.rev)));
-    ws.on("close", () => clients.delete(ws));
-    ws.on("message", (data) => {
-      let msg: { t: string; page?: string; ids?: string[]; sizes?: Record<string, [number, number]>; comments?: unknown };
+    const full = JSON.stringify(wire.full(store.get(), store.rev));
+    metrics.add("socketBytes", Buffer.byteLength(full));
+    ws.send(full);
+    ws.on("close", () => {
+      clients.delete(ws);
+      if (active === ws) {
+        active = undefined;
+        store.selection = store.viewing = null;
+      }
+    });
+    ws.on("message", (data, binary) => {
+      if (binary) return;
+      let msg: { t: string; batch?: string; page?: string; ids?: string[]; sizes?: Record<string, [number, number]>; comments?: unknown };
       try {
         msg = JSON.parse(String(data));
       } catch {
         return;
       }
-      if (msg.t === "view" && typeof msg.page === "string") store.viewing = msg.page;
-      else if (msg.t === "select") store.selection = { page: String(msg.page ?? ""), ids: Array.isArray(msg.ids) ? msg.ids.map(String) : [] };
+      if (!msg || typeof msg !== "object") return;
+      if (msg.t === "view" || msg.t === "select") {
+        const page = store.get().pages.find((p) => p.id === msg.page);
+        if (!page) return;
+        active = ws;
+        store.viewing = page.id;
+        const ids = Array.isArray(msg.ids) ? msg.ids.filter((id) => typeof id === "string").slice(0, 12) : [];
+        store.selection = { page: page.id, ids };
+      }
       else if (msg.t === "sizes" && msg.sizes && typeof msg.sizes === "object") {
         for (const [id, s] of Object.entries(msg.sizes)) {
           if (Array.isArray(s) && Number.isFinite(s[0]) && Number.isFinite(s[1])) store.sizes.set(id, [s[0], s[1]]);
@@ -233,7 +300,8 @@ export async function startServer(root: string, preferredPort = defaultPort(root
       }
       else if (msg.t === "comments") {
         void sendComments(msg.comments).then((r) => {
-          if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ t: "commented", ...r }));
+          metrics.add(r.ok ? "commentsSent" : "commentsFailed");
+          if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ t: "commented", batch: msg.batch, ...r }));
         });
       }
       else if (msg.t === "undo") store.undo();
@@ -258,6 +326,9 @@ export async function startServer(root: string, preferredPort = defaultPort(root
       if (current.pid === process.pid) fs.unlinkSync(lockFile(root));
     } catch {}
     store.unwatch();
+    executor.close();
+    metrics.flush();
+    dictation.close();
     await headless.close();
     for (const ws of clients) ws.terminate();
     wss.close();
@@ -301,7 +372,7 @@ function sendFile(res: http.ServerResponse, file: string, cache = "no-cache") {
     return res.end("Not found");
   }
   res.writeHead(200, { "content-type": MIME[path.extname(file).toLowerCase()] ?? "application/octet-stream", "cache-control": cache });
-  fs.createReadStream(file).pipe(res);
+  fs.createReadStream(file).on("error", () => res.destroy()).pipe(res);
 }
 
 function deny(res: http.ServerResponse, status: number, message: string) {

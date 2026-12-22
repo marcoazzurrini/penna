@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { before, test } from "node:test";
+import { afterEach, before, test } from "node:test";
 import { DocModel } from "../src/client/model.ts";
 import { Executor } from "../src/server/execute.ts";
 import { Headless } from "../src/server/headless.ts";
@@ -14,6 +14,8 @@ import { indexDoc, renderSubset } from "../src/shared/tree.ts";
 import type { PennaNode } from "../src/shared/types.ts";
 
 let tailwind: Tailwind;
+let exec: Executor;
+afterEach(() => exec?.close());
 before(async () => {
   tailwind = await Tailwind.create();
 });
@@ -21,7 +23,7 @@ before(async () => {
 /** A server-side store wired to a viewer model, as the WebSocket would wire them. */
 function setup() {
   const store = new Store(fs.mkdtempSync(path.join(os.tmpdir(), "penna-model-")));
-  const exec = new Executor(store, new Headless(() => ""), path.join(resolveDep("lucide-static"), "icons"), () => "");
+  exec = new Executor(store, new Headless(() => ""), path.join(resolveDep("lucide-static"), "icons"), () => "");
   const wire = new Wire("test", tailwind);
   wire.update(store.get(), store.rev);
   const model = new DocModel();

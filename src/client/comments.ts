@@ -1,3 +1,4 @@
+import { bindDictation } from "./dictation.ts";
 import { MAX_COMMENT_IDS, MAX_COMMENT_TEXT, MAX_COMMENTS, type Comment } from "../shared/comments.ts";
 import type { Camera, Rect } from "./camera.ts";
 
@@ -28,7 +29,7 @@ export interface CommentsOptions {
   /** The comments as the message the agent gets. */
   format(list: Comment[]): string;
   /** Hand the comments to the server. False when there is no connection. */
-  send(list: Comment[]): boolean;
+  send(list: Comment[], batch: string): boolean;
   load(): string | null;
   save(json: string): void;
   onToggle(on: boolean): void;
@@ -47,7 +48,7 @@ export function createComments(opts: CommentsOptions) {
   let on = false;
   /** The comment being written: a new one, or one from the list. */
   let draft: { item: Pinned; index: number } | null = null;
-  let sending = false;
+  let sending: { batch: string; items: Pinned[] } | null = null;
   let sendTimer: number | undefined;
   let noteTimer: number | undefined;
 
@@ -57,9 +58,9 @@ export function createComments(opts: CommentsOptions) {
   pop.className = "c-pop";
   pop.dataset.ui = "";
   pop.innerHTML =
-    `<textarea rows="3" maxlength="${MAX_COMMENT_TEXT}" placeholder="What should change here?" aria-label="Comment"></textarea>` +
-    `<div class="c-pop-row"><span class="c-pop-what"></span><button type="button" class="c-delete" title="Delete this comment">${icon("trash-2")}</button>` +
-    `<button type="button" class="c-cancel">Cancel</button><button type="submit" class="c-add"></button></div>`;
+    `<span class="c-pop-what"></span><textarea rows="3" maxlength="${MAX_COMMENT_TEXT}" placeholder="What should change here?" aria-label="Comment"></textarea>` +
+    `<span class="c-status" role="status" hidden></span><div class="c-pop-row"><button type="button" class="c-mic" aria-label="Dictate comment locally" title="Dictate comment locally">${icon("mic")}</button><button type="button" class="c-delete" title="Delete this comment">${icon("trash-2")}</button>` +
+    `<button type="button" class="c-cancel">Cancel</button><button type="button" class="c-add" title="Keep this note for a batch"></button><button type="submit" class="c-send" title="Send this comment (Enter)">Send</button></div>`;
   const field = pop.querySelector("textarea")!;
   const what = pop.querySelector<HTMLElement>(".c-pop-what")!;
   const addBtn = pop.querySelector<HTMLButtonElement>(".c-add")!;
@@ -67,7 +68,24 @@ export function createComments(opts: CommentsOptions) {
 
   const sendBtn = opts.bar.querySelector<HTMLButtonElement>("#comment-send")!;
   const copyBtn = opts.bar.querySelector<HTMLButtonElement>("#comment-copy")!;
+  const sendTitle = sendBtn.title, copyTitle = copyBtn.title;
   const clearBtn = opts.bar.querySelector<HTMLButtonElement>("#comment-clear")!;
+
+  const submit = pop.querySelector<HTMLButtonElement>(".c-send")!;
+  const mic = bindDictation(pop.querySelector(".c-mic")!, pop.querySelector(".c-status")!, field, updateActions);
+  field.oninput = updateActions;
+
+  function updateActions() {
+    addBtn.disabled = mic.active || !field.value.trim();
+    submit.disabled = !!sending || addBtn.disabled;
+    const editingPin = draft !== null && draft.index >= 0;
+    sendBtn.disabled = !!sending || editingPin;
+    copyBtn.disabled = editingPin;
+    const hint = "Save or cancel the current edit first";
+    sendBtn.title = editingPin ? hint : sendTitle;
+    copyBtn.title = editingPin ? hint : copyTitle;
+    placePop();
+  }
 
   // ---------- Geometry ----------
 
@@ -152,7 +170,10 @@ export function createComments(opts: CommentsOptions) {
 
   /** The camera moved: put every piece back in its place. Nothing is rebuilt. */
   function reposition() {
-    if (opts.pageId() !== drawnPage) return render();
+    if (opts.pageId() !== drawnPage) {
+      closeDraft(true);
+      return render();
+    }
     for (const [el, rect] of placed) place(el, rect);
     placePop();
   }
@@ -187,7 +208,7 @@ export function createComments(opts: CommentsOptions) {
     if (typing && draft) field.focus();
     const n = list.length;
     opts.bar.hidden = !n;
-    sendBtn.disabled = sending;
+    updateActions();
     sendBtn.lastElementChild!.textContent = sending ? "Sending…" : `Send ${n} comment${n === 1 ? "" : "s"}`;
   }
 
@@ -203,6 +224,7 @@ export function createComments(opts: CommentsOptions) {
 
   function open(item: Pinned, index: number) {
     closeDraft(true);
+    if (draft) return;
     draft = { item, index };
     field.value = item.text;
     const layers = names(item.ids);
@@ -215,18 +237,25 @@ export function createComments(opts: CommentsOptions) {
   }
 
   /** Close the note box. With `keep`, a note that has text is saved first. */
-  function closeDraft(keep: boolean) {
+  function closeDraft(keep: boolean): Pinned | undefined {
     if (!draft) return;
+    mic.cancel();
     const text = field.value.trim();
+    let saved: Pinned | undefined;
     if (keep && text) {
       const item = { ...draft.item, text };
       if (draft.index >= 0) list[draft.index] = item;
       else if (list.length < MAX_COMMENTS) list.push(item);
-      else showNote(`A batch holds at most ${MAX_COMMENTS} comments. Send these first.`, true);
+      else {
+        showNote("Send the queued comments first.", true);
+        return;
+      }
+      saved = item;
       persist();
     }
     draft = null;
     render();
+    return saved;
   }
 
   function start(target: { top: string; ids: string[] } | null, rect: Rect) {
@@ -234,14 +263,17 @@ export function createComments(opts: CommentsOptions) {
     open({ page: opts.pageId(), top: target.top, ids: target.ids, text: "", rect }, -1);
   }
 
+  addBtn.onclick = () => closeDraft(true);
   pop.onsubmit = (e) => {
     e.preventDefault();
-    closeDraft(true);
+    if (submit.disabled) return;
+    const item = closeDraft(true);
+    if (item) send([item]);
   };
   field.onkeydown = (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
-      closeDraft(true);
+      pop.requestSubmit();
     } else if (e.key === "Escape") closeDraft(false);
   };
   pop.querySelector<HTMLButtonElement>(".c-cancel")!.onclick = () => closeDraft(false);
@@ -251,20 +283,22 @@ export function createComments(opts: CommentsOptions) {
     closeDraft(false);
   };
 
-  const plain = (): Comment[] => list.map(({ page, top, ids, text }) => ({ page, top, ids, text }));
+  const plain = (items: Pinned[]) => items.map(({ page, top, ids, text }) => ({ page, top, ids, text }));
 
-  sendBtn.onclick = () => {
-    closeDraft(true);
-    if (!list.length || sending) return;
-    if (!opts.send(plain())) return showNote("Not connected to penna. Try again in a moment.", true);
-    sending = true;
-    sendTimer = window.setTimeout(() => result({ ok: false, error: "penna did not answer. The comments are still here." }), 40_000);
+  function send(items: Pinned[]) {
+    if (!items.length || sending) return;
+    const batch = crypto.randomUUID();
+    if (!opts.send(plain(items), batch)) return showNote("Not connected. Your comments are saved.", true);
+    sending = { batch, items };
+    sendTimer = window.setTimeout(() => result({ batch, ok: false, error: "Delivery unknown. Check the chat before retrying." }), 40_000);
     render();
-  };
+  }
+
+  // The toolbar acts only on the numbered pins, never on a new draft.
+  sendBtn.onclick = () => send([...list]);
   copyBtn.onclick = async () => {
-    closeDraft(true);
     try {
-      await navigator.clipboard.writeText(opts.format(plain()));
+      await navigator.clipboard.writeText(opts.format(plain(list)));
       showNote("Copied. Paste it in your agent's chat.");
     } catch {
       showNote("The browser did not allow copying.", true);
@@ -278,13 +312,23 @@ export function createComments(opts: CommentsOptions) {
   };
 
   /** The server's answer to a send. */
-  function result(msg: { ok: boolean; error?: string }) {
-    if (!sending) return;
-    sending = false;
+  function result(msg: { batch: string; ok: boolean; error?: string }) {
+    if (!sending || sending.batch !== msg.batch) return;
+    const { items } = sending;
+    sending = null;
     clearTimeout(sendTimer);
     if (msg.ok) {
-      const n = list.length;
-      list = [];
+      // Editing a pin replaces its object. Only remove the versions actually sent.
+      const n = items.length;
+      const editing = draft && list[draft.index];
+      list = list.filter((item) => !items.includes(item));
+      if (draft && editing) {
+        draft.index = list.indexOf(editing);
+        if (draft.index < 0) {
+          deleteBtn.hidden = true;
+          addBtn.textContent = "Add";
+        }
+      }
       persist();
       showNote(`Sent ${n} comment${n === 1 ? "" : "s"} to the agent's chat.`);
     } else showNote(msg.error ?? "The comments were not sent.", true);

@@ -1,5 +1,4 @@
 import { formatComments } from "../shared/comments.ts";
-import { refsIn } from "../shared/tree.ts";
 import type { PennaNode, PennaPage } from "../shared/types.ts";
 import type { DocMessage } from "../shared/wire.ts";
 import { createCamera, type Rect } from "./camera.ts";
@@ -17,6 +16,8 @@ interface Rendered {
   el: HTMLElement;
   label: HTMLElement;
   sig: string;
+  themes: string;
+  instances: Map<PennaNode, HTMLElement | null>;
   node: PennaNode;
 }
 
@@ -146,7 +147,7 @@ function startViewer() {
     return true;
   }
 
-  function onMessage(msg: DocMessage | { t: "commented"; ok: boolean; error?: string }) {
+  function onMessage(msg: DocMessage | { t: "commented"; batch: string; ok: boolean; error?: string }) {
     if (msg.t === "commented") return comments.result(msg);
     if (msg.t !== "doc") return;
     const label = msg.branch ? `${msg.project} · ${msg.branch}` : msg.project;
@@ -231,7 +232,7 @@ function startViewer() {
       clearCanvas();
       lastPage = pg?.id ?? "";
       storage.set(key("page"), lastPage);
-      send({ t: "view", page: lastPage });
+      selected = null;
     }
     applyVariables(doc.variables);
     void loadFonts(fontFamilies(doc));
@@ -241,17 +242,35 @@ function startViewer() {
     const nodes = pg?.children ?? [];
     for (const node of nodes) {
       seen.add(node.id);
-      const sig = signature(node, pg!.id);
+      const sig = model.signature(node, pg!.id);
       const prev = rendered.get(node.id);
       if (prev && prev.sig === sig) {
         prev.node = node;
         continue;
       }
+      // When only a component changed, keep the rest of the screen and its Play state.
+      // Rebuild if an instance became visible or hidden and needs a new insertion point.
+      if (prev && prev.node === node && prev.themes === model.themesKey && prev.instances.size) {
+        const replacements = new Map<PennaNode, HTMLElement>();
+        for (const [inst, old] of prev.instances) {
+          const fresh = old && renderNode(inst, ctx);
+          if (!fresh) break;
+          replacements.set(inst, fresh);
+        }
+        if (replacements.size === prev.instances.size) {
+          for (const [inst, fresh] of replacements) prev.instances.get(inst)!.replaceWith(fresh);
+          prev.instances = replacements;
+          prev.sig = sig;
+          prev.el.classList.remove("cv");
+          continue;
+        }
+      }
       const wrap = document.createElement("div");
       wrap.className = "pn-top";
       wrap.dataset.top = node.id;
       wrap.style.transform = `translate(${node.x ?? 0}px,${node.y ?? 0}px)`;
-      const content = renderNode(node, ctx);
+      const instances = new Map<PennaNode, HTMLElement | null>();
+      const content = renderNode(node, { ...ctx, instances });
       if (content) wrap.appendChild(content);
       if (prev) prev.el.replaceWith(wrap);
       else world.appendChild(wrap);
@@ -259,7 +278,7 @@ function startViewer() {
       label.firstElementChild!.textContent = node.name ?? node.id;
       (label.lastElementChild as HTMLAnchorElement).href = previewUrl(pg!.id, node.id);
       if (!prev) labels.appendChild(label);
-      rendered.set(node.id, { el: wrap, label, sig, node });
+      rendered.set(node.id, { el: wrap, label, sig, node, instances, themes: model.themesKey });
     }
     for (const [id, r] of rendered) {
       if (seen.has(id)) continue;
@@ -286,6 +305,10 @@ function startViewer() {
         const w = r.el.offsetWidth, h = r.el.offsetHeight;
         sizes.set(id, { w, h });
         fresh[id] = [w, h];
+      }
+      // Read every size before changing styles to avoid forcing layout per frame.
+      for (const [id, [w, h]] of Object.entries(fresh)) {
+        const r = rendered.get(id)!;
         r.el.style.containIntrinsicSize = `auto ${w}px auto ${h}px`;
         r.el.classList.add("cv");
       }
@@ -299,7 +322,9 @@ function startViewer() {
 
     updateEmpty();
 
-    if (selected && !model.index.has(selected) && !world.querySelector(`[data-id="${CSS.escape(selected)}"]`)) selected = null;
+    const lost = selected && !world.querySelector(`[data-id="${CSS.escape(selected)}"]`);
+    if (lost) selected = null;
+    if (pageChanged || resendSizes || lost) send({ t: "view", page: pageId, ids: selected ? [selected] : [] });
     sidebar.renderPages();
     // The layer tree only shows the open page, so most updates leave it as it is.
     if (pageChanged || layersChanged) sidebar.renderLayers(selected);
@@ -311,41 +336,6 @@ function startViewer() {
     const msg = !doc ? "" : !doc.pages.some((p) => p.children.length) ? "No designs yet." : !page()?.children.length ? "This page is empty." : "";
     empty.hidden = !msg;
     if (msg) empty.firstElementChild!.textContent = msg;
-  }
-
-  /**
-   * A string that changes whenever the frame's rendered output could change: the
-   * server's hash of the frame, of each frame holding a component it uses, and the themes.
-   */
-  function signature(node: PennaNode, pageId: string): string {
-    let sig = model.hashOf(pageId, node.id) ?? JSON.stringify(node);
-    for (const id of refsUsed(node)) {
-      const loc = model.index.get(id);
-      sig += ` ${id}=${loc ? model.hashOf(loc.page.id, loc.top.id) : "-"}`;
-    }
-    return sig + model.themesKey;
-  }
-
-  // Unchanged nodes keep their objects between updates, so their refs can be cached.
-  const directRefs = new WeakMap<PennaNode, string[]>();
-  function cachedRefs(node: PennaNode): string[] {
-    let refs = directRefs.get(node);
-    if (!refs) directRefs.set(node, (refs = refsIn(node)));
-    return refs;
-  }
-
-  /** Ids of components that `node` uses, directly or through nested instances. */
-  function refsUsed(node: PennaNode): Set<string> {
-    const out = new Set<string>();
-    const queue = [...cachedRefs(node)];
-    while (queue.length) {
-      const id = queue.pop()!;
-      if (out.has(id)) continue;
-      out.add(id);
-      const comp = model.index.get(id)?.node;
-      if (comp) queue.push(...cachedRefs(comp));
-    }
-    return out;
   }
 
   // ---------- Camera ----------
@@ -505,7 +495,7 @@ function startViewer() {
     pageId: () => pageId,
     hitTest,
     format: (list) => (model.doc ? formatComments(model.doc, model.index, list) : ""),
-    send: (list) => send({ t: "comments", comments: list }),
+    send: (list, batch) => send({ t: "comments", batch, comments: list }),
     load: () => storage.get(key("comments")),
     save: (json) => storage.set(key("comments"), json),
     // Play mode and comment mode both take the click, so only one is on at a time.

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { compile } from "tailwindcss";
-import type { PennaNode } from "../shared/types.ts";
+import type { PennaNode, NodePatch } from "../shared/types.ts";
 import { resolveDep } from "./paths.ts";
 
 type Compiler = Awaited<ReturnType<typeof compile>>;
@@ -41,10 +41,10 @@ export function classesIn(nodes: PennaNode[], out = new Set<string>()): Set<stri
   const add = (cls: string | undefined) => {
     if (cls) for (const c of cls.split(/\s+/)) if (c) out.add(c);
   };
-  const visit = (n: PennaNode) => {
+  const visit = (n: PennaNode | NodePatch) => {
     add(n.class);
     if (n.spans) for (const s of n.spans) add(s.class);
-    if (n.overrides) for (const k in n.overrides) add(n.overrides[k].class);
+    if (n.overrides) for (const k in n.overrides) visit(n.overrides[k]);
     if (n.children) for (const c of n.children) visit(c);
   };
   for (const n of nodes) visit(n);
