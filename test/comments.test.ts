@@ -11,6 +11,9 @@ import { validThread } from "../src/server/chat.ts";
 import { startServer, type PennaServer } from "../src/server/http.ts";
 import { pkgPath } from "../src/server/paths.ts";
 
+// The server remembers the agents of a project here. Not in the real cache.
+process.env.PENNA_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "penna-cache-"));
+
 // Comments are written in the viewer and sent to the chat of the agent that last edited
 // the design. The tests replace the sender, so nothing reaches a real chat.
 
@@ -99,6 +102,45 @@ test("comments go to the thread that last edited, with the layers by name and id
   assert.ok(text.includes(`Layers: "Title" (${ids.Title}), "Card" (${ids.Card})`), text);
   assert.ok(text.includes("Comment: Make these\n   bigger"), text);
   assert.ok(text.includes("Layers: the whole screen"), text);
+});
+
+test("a restarted server still knows where comments go", async () => {
+  // The server stops with the agent session that started it, often before the user comments.
+  const root = server.store.root;
+  await server.close();
+  server = await startServer(root, 0);
+  server.chat.send = async (thread, text) => {
+    sent.push({ thread, text });
+  };
+  sent = [];
+  const r = await viewerSend({ t: "comments", comments: [{ page: "demo", top: ids.Home, ids: [ids.Title], text: "Hi" }] });
+  assert.deepEqual(r, { t: "commented", ok: true });
+  assert.equal(sent[0].thread, "thread-editor");
+});
+
+test("a session that just started gets the comments before its first edit", async () => {
+  // A new agent session opens the canvas and the user comments at once. The thread of
+  // an earlier session must not get them.
+  const comment = { t: "comments", comments: [{ page: "demo", top: ids.Home, ids: [ids.Title], text: "Hi" }] };
+  sent = [];
+  server.hello("thread-new");
+  assert.deepEqual(await viewerSend(comment), { t: "commented", ok: true });
+  assert.equal(sent[0].thread, "thread-new");
+
+  // A session whose server runs in another process says it over HTTP, with the token.
+  const hello = (token: string) =>
+    fetch(server.info.url + "/api/hello", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ thread: "thread-http" }),
+    });
+  assert.equal((await hello("wrong")).status, 403);
+  assert.equal((await hello(server.info.token)).status, 200);
+  sent = [];
+  assert.deepEqual(await viewerSend(comment), { t: "commented", ok: true });
+  assert.equal(sent[0].thread, "thread-http");
+  // The later tests expect the first agent again.
+  server.hello("thread-editor");
 });
 
 test("a layer name cannot break out of its line in the message", () => {

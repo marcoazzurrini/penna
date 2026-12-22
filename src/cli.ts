@@ -52,7 +52,13 @@ async function main() {
       const portFlag = flag("--port");
       const open = flag("--open") !== undefined;
       const quiet = flag("--quiet") !== undefined;
+      const parentFlag = flag("--parent");
       noExtraArgs();
+      const parent = parentFlag ? Number(parentFlag) : null;
+      if (parent !== null && (!Number.isInteger(parent) || parent <= 1)) {
+        process.stderr.write(`Invalid parent pid "${parentFlag}".\n`);
+        process.exit(1);
+      }
       const port = portFlag ? Number(portFlag) : defaultPort(root);
       if (!Number.isInteger(port) || port < 0 || port > 65535) {
         process.stderr.write(`Invalid port "${portFlag}".\n`);
@@ -73,6 +79,8 @@ async function main() {
         return null;
       });
       if (!server) return;
+      // Started by an agent: comments go to its chat, also before its first edit.
+      server.hello(ownThread());
       if (!quiet) {
         console.log(`penna  ${server.info.url}`);
         console.log(`       ${path.relative(process.cwd(), server.store.dir) || ".penna"}/ · ${server.store.get().pages.length} page(s)`);
@@ -84,6 +92,16 @@ async function main() {
       };
       process.on("SIGINT", stop);
       process.on("SIGTERM", stop);
+      // Started for one agent session: stop when that session is gone, however it ended.
+      if (parent !== null) {
+        setInterval(() => {
+          try {
+            process.kill(parent, 0);
+          } catch {
+            void stop();
+          }
+        }, 2000).unref();
+      }
       return;
     }
     case "url": {

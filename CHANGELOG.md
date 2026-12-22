@@ -1,5 +1,23 @@
 # @marcoazzurrini/penna
 
+## 0.6.3
+
+### Patch Changes
+
+- 26e5d8f: The viewer shows up again in T3 Code's list of a chat's local servers. The MCP server now starts the viewer as a process of its own. T3 Code skips a server that runs in the agent's own process group, and a viewer inside the MCP process was in that group. The viewer still stops when the agent session ends.
+
+## 0.6.2
+
+### Patch Changes
+
+- 30cf7a9: Comments from the viewer reach the agent's chat as soon as its session starts. Before, the server learned the chat only when the agent ran `execute`, so a comment sent before the first edit failed with "No T3 Code agent has used this canvas", or went to the chat of an earlier session.
+
+## 0.6.1
+
+### Patch Changes
+
+- bb4ae57: Sending comments no longer fails with "No T3 Code agent has used this canvas since it started" after the viewer's server restarts. The server stops with the agent session that started it, and it forgot which chat the comments go to. It now remembers that per project, in `~/.cache/penna`.
+
 ## 0.6.0
 
 ### Minor Changes
