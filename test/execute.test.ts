@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { beforeEach, test } from "node:test";
+import { afterEach, beforeEach, test } from "node:test";
 import { Executor } from "../src/server/execute.ts";
 import { Headless, type LayoutReport, type Renderer } from "../src/server/headless.ts";
 import { resolveDep } from "../src/server/paths.ts";
@@ -30,9 +30,13 @@ function fakeRenderer(delay = 0) {
   return { renderer, seen };
 }
 
-const withRenderer = (renderer: Renderer) => (exec = new Executor(store, renderer, iconDir, () => "http://localhost:0"));
+const withRenderer = (renderer: Renderer) => {
+  exec.close();
+  exec = new Executor(store, renderer, iconDir, () => "http://localhost:0");
+};
 let store: Store;
 let exec: Executor;
+afterEach(() => exec.close());
 
 beforeEach(() => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "penna-test-"));
@@ -298,4 +302,123 @@ test("a broken page file is kept, reported, and never overwritten", async () => 
   assert.match(r.text, /^beta-2/, "the broken file's id is not reused");
   assert.match(r.text, /pages\/beta\.json is ignored: it has git conflict markers/);
   assert.equal(fs.readFileSync(file, "utf8"), conflicted);
+});
+
+test("edits preserve unrelated screen identity, including when moving between screens", async () => {
+  await run('Insert(page, [{name:"A", children:["move"]}, {name:"B"}, {name:"C"}])');
+  const [a, b, c] = doc().pages[0].children;
+  const r = await run('Move("move","B"); Update("B/move",{text:"moved"})');
+  assert.equal(r.outcome, "committed", r.text);
+  const next = doc().pages[0].children;
+  assert.notEqual(a, next[0]);
+  assert.notEqual(b, next[1]);
+  assert.equal(c, next[2]);
+  assert.equal(next[1].children![0].text, "moved");
+  assert.deepEqual(new Store(store.root).get(), doc());
+});
+
+test("undo during layout and stale expected revisions reject the write", async () => {
+  await run('Insert(page,{name:"A"})');
+  await run('Update("A",{name:"B"})');
+  const fake = fakeRenderer();
+  const layout = fake.renderer.layout;
+  fake.renderer.layout = async (...args) => {
+    store.undo();
+    return layout(...args);
+  };
+  withRenderer(fake.renderer);
+  const r = await run('Update("B",{name:"C"}); await Layout("C")');
+  assert.equal(r.outcome, "conflict");
+  assert.equal(doc().pages[0].children[0].name, "A");
+  assert.equal((await exec.run({ expectedRevision: 2, code: 'Delete("A")' })).outcome, "conflict");
+});
+
+test("post-commit verification releases the writer and reports each job separately", async () => {
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const fake = fakeRenderer();
+  fake.renderer.screenshot = async () => {
+    started.resolve();
+    await gate.promise;
+    throw new Error("shot failed");
+  };
+  withRenderer(fake.renderer);
+  const first = run('Insert(page,{name:"A"}); Screenshot("A"); Check("A")');
+  await started.promise;
+  const next = await run('Update("A",{name:"B"})');
+  gate.resolve();
+  const r = await first;
+  assert.equal(next.revision, 2);
+  assert.equal(r.revision, 1);
+  assert.equal(r.outcome, "committed");
+  assert.equal(r.verification?.length, 2);
+  assert.match(r.verification![0].error!, /shot failed/);
+  assert.equal(fake.seen[0].pages[0].children[0].name, "A");
+  assert.match(r.text, /Check A/);
+});
+
+test("a change listener failure does not invalidate a committed edit", async () => {
+  store.once("change", () => { throw new Error("listener failed"); });
+  const result = await run('Insert(page,"A")');
+  assert.equal(result.outcome, "committed");
+  assert.equal(result.ok, true);
+  assert.equal(store.rev, 1);
+});
+
+test("bounded queries, per-session globals and unmatched overrides", async () => {
+  const r = await exec.run({ sessionId: "a", code: `
+    shared = Insert(page, {name:"Card",component:true,children:["First","Second"]})
+    let inst=Insert(page,{ref:shared})
+    Update(inst+"/Missing",{text:"X"})
+    Print(Get(shared,0).children, FindIds(n=>true,shared,1).length)
+  ` });
+  assert.match(r.text, /… 2 1/);
+  assert.match(r.text, /Unknown override "Missing"/);
+  assert.equal((await exec.run({ sessionId:"b", code:"Print(typeof shared)" })).text, "undefined");
+  const err = await run('Print("a".repeat(30000)); throw Error("stop")');
+  assert.equal(err.truncated, true);
+  assert.ok(err.text.length < 24500);
+});
+
+test("identical retries execute once, and repairs stay in the caller's session", async () => {
+  const request = { sessionId: "one", requestId: "retry", code: 'Insert(page, "Hello")' };
+  const [first, second] = await Promise.all([exec.run(request), exec.run(request)]);
+  assert.equal(first.outcome, "committed");
+  assert.equal(second.replayed, true);
+  assert.equal(doc().pages[0].children.length, 1);
+  assert.equal((await exec.run({ ...request, code: 'Insert(page, "Oops")' })).outcome, "rejected");
+  const failed = await exec.run({ sessionId: "one", code: 'Get("missing")' });
+  assert.equal((await exec.run({ sessionId: "two", editId: failed.editId, edits: [{find:"missing",replace:"Hello"}] })).ok, false);
+  assert.equal((await exec.run({ sessionId: "one", editId: failed.editId, edits: [{find:"missing",replace:"Hello"}] })).ok, true);
+});
+
+test("the parent interrupts CPU loops after await without blocking later edits", async () => {
+  await run('saved = Insert(page, {name:"Saved"})');
+  exec.limits.total = 200;
+  const stuck = run('Update(saved, {name:"Lost"}); await Promise.resolve(); while (true) {}');
+  const next = run('Print(typeof saved); Update("Saved", {name:"Next"})');
+  const result = await stuck;
+  assert.equal(result.outcome, "rejected");
+  assert.match(result.text, /did not finish.*globals were reset/);
+  const resumed = await next;
+  assert.equal(resumed.outcome, "committed", resumed.text);
+  assert.match(resumed.text, /^undefined/);
+  assert.equal(doc().pages[0].children[0].name, "Next");
+  assert.equal(store.rev, 2);
+});
+
+test("shutting down cancels pending snippet and queued writes", async () => {
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<LayoutReport>();
+  const fake = fakeRenderer();
+  fake.renderer.layout = () => { started.resolve(); return gate.promise; };
+  withRenderer(fake.renderer);
+  const running = run('await Layout(Insert(page, "Busy"))');
+  await started.promise;
+  const queued = run('Insert(page, "Queued")');
+  exec.close();
+  gate.resolve({ width: 1, height: 1, nodes: [], problems: [] });
+  assert.equal((await running).outcome, "rejected");
+  assert.equal((await queued).outcome, "rejected");
+  assert.equal(store.rev, 0);
 });

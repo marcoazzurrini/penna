@@ -1,11 +1,12 @@
 import { KEYFRAME_STOP, KEYFRAMES_NAME } from "../shared/schema.ts";
 import { cssValue, kebab, styleToCss, variablesToCss } from "../shared/style.ts";
 import { expandRef, type NodeLookup } from "../shared/tree.ts";
-import type { Keyframes, PennaDoc, PennaNode } from "../shared/types.ts";
+import type { NodePatch, Keyframes, PennaDoc, PennaNode } from "../shared/types.ts";
 
 export interface RenderCtx {
   doc: PennaDoc;
   index: NodeLookup;
+  instances?: Map<PennaNode, HTMLElement | null>;
 }
 
 const MAX_REF_DEPTH = 12;
@@ -19,9 +20,13 @@ export function assetUrl(src: string): string {
 export function renderNode(node: PennaNode, ctx: RenderCtx, depth = 0): HTMLElement | null {
   if (node.hidden) return null;
   if (node.type === "ref") {
+    const record = (el: HTMLElement | null) => {
+      if (!depth) ctx.instances?.set(node, el);
+      return el;
+    };
     const expanded = depth < MAX_REF_DEPTH ? expandRef(node, ctx.index) : undefined;
-    if (!expanded) return missing(node);
-    if (expanded.hidden) return null;
+    if (!expanded) return record(missing(node));
+    if (expanded.hidden) return record(null);
     const el = renderNode(expanded, ctx, depth + 1);
     if (el) {
       el.dataset.ref = node.ref;
@@ -29,7 +34,7 @@ export function renderNode(node: PennaNode, ctx: RenderCtx, depth = 0): HTMLElem
       const component = ctx.index.get(node.ref ?? "")?.node.name;
       if (component) el.dataset.refName = component;
     }
-    return el;
+    return record(el);
   }
 
   let el: HTMLElement;
@@ -146,11 +151,11 @@ function nodeFamilies(top: PennaNode): string[] {
   let cached = familiesIn.get(top);
   if (!cached) {
     const found = new Set<string>();
-    const visit = (n: PennaNode) => {
+    const visit = (n: PennaNode | NodePatch) => {
       addFamily(found, n.style?.fontFamily);
       n.spans?.forEach((s) => addFamily(found, s.style?.fontFamily));
       for (const m of n.class?.matchAll(/font-\['?([^\]']+)'?\]/g) ?? []) addFamily(found, m[1].replace(/_/g, " "));
-      if (n.overrides) for (const k in n.overrides) addFamily(found, n.overrides[k].style?.fontFamily);
+      if (n.overrides) for (const k in n.overrides) visit(n.overrides[k]);
       n.children?.forEach(visit);
     };
     visit(top);

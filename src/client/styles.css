@@ -503,7 +503,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  width: 280px;
+  width: min(300px, calc(100% - 16px));
   margin: 0;
   padding: 8px;
   border: 1px solid var(--ui-line);
@@ -534,7 +534,6 @@ body {
   gap: 4px;
 }
 .c-pop-what {
-  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -555,7 +554,22 @@ body {
 .c-pop button:hover {
   background: var(--ui-hover);
 }
-.c-pop .c-add {
+.c-pop .c-mic {
+  margin-right: auto;
+  padding: 6px;
+}
+.c-pop .c-mic[aria-pressed=true] {
+  background: #be2843;
+  color: white;
+}
+.c-status {
+  color: var(--ui-muted);
+}
+.c-pop button:disabled {
+  opacity: .5;
+  cursor: default;
+}
+.c-pop .c-send {
   background: var(--ui-accent);
   color: #fff;
 }

@@ -15,6 +15,7 @@ const HELP = `penna: an agent-first design canvas that lives in your repo.
 Usage:
   penna [dev] [--port N] [--open]   Start the viewer for this project
   penna url                          Print this project's viewer URL, starting it in the background if needed
+  penna stats [--reset]              Show or clear this running server’s local performance counters
   penna ls                           List the viewers of every git worktree of this repo
   penna mcp                          Run the MCP server (stdio) for agents
   penna exec [CODE | -]              Run a snippet (reads stdin when CODE is - or missing)
@@ -107,6 +108,19 @@ async function main() {
       noExtraArgs();
       const info = (await findServer(root)) ?? (await spawnServer(root));
       console.log(info.url);
+      return;
+    }
+    case "stats": {
+      const reset = args[0] === "--reset";
+      if (reset) args.shift();
+      noExtraArgs();
+      const info = await findServer(root);
+      if (!info) throw new Error("No running penna server for this project.");
+      const res = await fetch(info.url + "/api/stats", {
+        method: reset ? "POST" : "GET", headers: { authorization: `Bearer ${info.token}` }, redirect: "error", signal: AbortSignal.timeout(3000),
+      });
+      if (!res.ok) throw new Error("Could not read server metrics.");
+      console.log(JSON.stringify(await res.json(), null, 2));
       return;
     }
     case "ls":

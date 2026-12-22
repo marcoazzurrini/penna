@@ -7,6 +7,8 @@ description: Design UI screens on the penna canvas, an agent-first design tool w
 
 The `execute` tool runs a JavaScript snippet that reads and edits this project's penna design. Designs render as real HTML and CSS, so use normal CSS (flexbox, grid) and Tailwind v4 classes. One call can build a whole screen: use loops, helpers, and nested children.
 
+Start an existing design with `Print(State(), Tree(page, 0))`. Inspect the selection or a specific screen by id with `Get(id, 1)`. Group related edits into one call when the user should undo them together.
+
 MODEL
 - Project → pages → nodes. One penna per project. Nodes placed directly on a page are screens with canvas `x`,`y`. Omit x/y to auto-place to the right.
 - Node: `{type?, name?, class?, style?, children?, text?, icon?, src?, svg?, ref?, overrides?, component?, theme?, hidden?, state?, on?, x?, y?}`.
@@ -24,8 +26,9 @@ API (globals)
 - `Insert(parent, node | node[], index?)` → id or ids. parent is a page id or a node path.
 - `Update(path, patch)`: style merges (null deletes a key); other props replace.
 - `Replace(path, node)` → id. `Delete(path)`. `Move(path, parent?, index?)`. `Copy(path, parent?, patch?)` → id.
-- `Get(path, depth?)` → node JSON. `Find(fn, root?)` → matching nodes. `Tree(path?, depth=4)` → compact outline string.
-- `State()` → pages, current page, selection. `Selection()` → ids the user clicked in the viewer.
+- `Get(path, depth?)` → node JSON. Depth 0 summarizes children by count. `Tree(path?, depth=4)` → compact outline string.
+- `FindIds(fn, root?, limit=100)` → matching ids, stopping at the limit (1–1000). `Find(fn, root?)` returns full matching nodes. Use a page or node id to narrow the search.
+- `State()` → pages, current page, selection and starting revision. Look up existing pages here because `Page(name)` creates missing pages. `Selection()` → ids the user clicked in the viewer.
 - `SetVariables(vars, theme?)`, `GetVariables()`.
 - `Components()` → `[{id, name, page}]` for every component in the project.
 - `Icons("words", limit?)` → Lucide icon names, best match first, e.g. `Icons("close")`. Use it when unsure of a name.
@@ -48,11 +51,12 @@ MOTION
 - Animate `opacity`, `translate`, `scale`, `rotate` and colors. Animating size or position properties re-lays out the page on every frame.
 
 RULES
-- Each call is atomic: on error nothing changes. Fix a failed call with `editId` and `edits` (find/replace on the failed snippet) instead of resending it.
-- Calls run one at a time, and each must finish within 60 s. Values of the wrong kind (e.g. `class` as an array) fail the call.
-- Name nodes you will reference later. The result lists `name=id` for every named node you created.
-- Globals assigned without let/const persist between calls, e.g. `home = Insert(...)`.
-- Read before editing an existing design: `Print(Tree())`.
+- Use the optional MCP argument `expectedRevision` from the last `State().revision` to guard an edit. Revisions apply only to the running server. On `conflict`, read the current design again. On `recovery`, stop writing and inspect the files.
+- For an identical retry in the same MCP session, reuse a unique `requestId`. The server retains up to 128 receipts for up to ten minutes. Replays omit images. After a restart or expiry, inspect the design before retrying.
+- A `rejected` snippet saved no design changes. Fix it with `editId` and `edits` (find/replace) and a fresh request id. Values of the wrong kind (e.g. `class` as an array) fail the call.
+- Evaluation and edits run one at a time with a 60 s evaluation budget. Check `outcome`, `revision` and the separate `verification` results. After `committed`, retry a failed check or screenshot by itself with the returned revision. Never repeat the mutation to get an image.
+- Name nodes you will reference later. The result lists up to 60 created entries. If output is truncated, narrow the query.
+- Globals assigned without let/const can persist even after a failed snippet, e.g. `home = Insert(...)`. The evaluator keeps the 32 most recently used session contexts. A timeout that restarts the evaluator or a process failure clears all sessions' globals. Recover ids with `State()` and `FindIds` after a reset, reconnect or undo.
 - The user can comment on layers in the viewer. The comments arrive as a chat message that names each layer as "name" (id). Use those ids as paths, and answer every comment.
 - Give screens an explicit width (1440 desktop, 390 mobile) and let height grow.
 - Verify with `Check`, and take one `Screenshot` per finished section, in the same call that builds it.

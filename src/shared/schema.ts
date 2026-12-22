@@ -177,6 +177,7 @@ function variablesProblem(v: unknown, what: string): string | null {
 /** The first problem in the parsed contents of `pages/<id>.json`, or null. */
 export function pageFileProblem(v: unknown): string | null {
   if (!isObject(v)) return `expected an object, got ${show(v)}`;
+  if (v.version !== undefined && v.version !== 2) return `unsupported version ${show(v.version)}`;
   if (v.name !== undefined && typeof v.name !== "string") return `name must be a string, got ${show(v.name)}`;
   if (v.children === undefined) return null;
   return childrenProblem(v.children, new Set());
@@ -185,6 +186,7 @@ export function pageFileProblem(v: unknown): string | null {
 /** The first problem in the parsed contents of `project.json`, or null. */
 export function projectFileProblem(v: unknown): string | null {
   if (!isObject(v)) return `expected an object, got ${show(v)}`;
+  if (v.version !== undefined && v.version !== 2) return `unsupported version ${show(v.version)}`;
   if (v.pages !== undefined && !(Array.isArray(v.pages) && v.pages.every((p) => typeof p === "string"))) {
     return `pages must be an array of page ids, got ${show(v.pages)}`;
   }

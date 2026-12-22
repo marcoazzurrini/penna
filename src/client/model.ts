@@ -1,4 +1,4 @@
-import { indexInto, type Located } from "../shared/tree.ts";
+import { refsIn, indexInto, type Located } from "../shared/tree.ts";
 import type { PennaDoc, PennaNode, PennaPage } from "../shared/types.ts";
 import { frameKey, type DocMessage } from "../shared/wire.ts";
 
@@ -18,6 +18,41 @@ export class DocModel {
   private frames = new Map<string, { node: PennaNode; hash: string }>();
   /** Page objects, kept across messages so index entries stay valid. */
   private pages = new Map<string, PennaPage>();
+
+  /**
+   * A string that changes whenever the frame's rendered output could change: the
+   * server's hash of the frame, of each frame holding a component it uses, and the themes.
+   */
+  signature(node: PennaNode, pageId: string): string {
+    let sig = this.hashOf(pageId, node.id) ?? JSON.stringify(node);
+    for (const id of this.refsUsed(node)) {
+      const loc = this.index.get(id);
+      sig += ` ${id}=${loc ? this.hashOf(loc.page.id, loc.top.id) : "-"}`;
+    }
+    return sig + this.themesKey;
+  }
+
+  // Unchanged nodes keep their objects between updates, so their refs can be cached.
+  private directRefs = new WeakMap<PennaNode, string[]>();
+  private cachedRefs(node: PennaNode): string[] {
+    let refs = this.directRefs.get(node);
+    if (!refs) this.directRefs.set(node, (refs = refsIn(node)));
+    return refs;
+  }
+
+  /** Ids of components that `node` uses, directly or through nested instances. */
+  private refsUsed(node: PennaNode): Set<string> {
+    const out = new Set<string>();
+    const queue = [...this.cachedRefs(node)];
+    while (queue.length) {
+      const id = queue.pop()!;
+      if (out.has(id)) continue;
+      out.add(id);
+      const comp = this.index.get(id)?.node;
+      if (comp) queue.push(...this.cachedRefs(comp));
+    }
+    return out;
+  }
 
   /** The server's hash of a top-level node, which changes when anything inside it does. */
   hashOf(page: string, id: string): string | undefined {

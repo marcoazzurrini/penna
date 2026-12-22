@@ -26,6 +26,7 @@ export function startPreview(params: URLSearchParams) {
   play.set(true);
   root.addEventListener("click", (e) => play.click(e.clientX, e.clientY));
 
+  let signature: string | undefined;
   let variableNames: string[] = [];
 
   function onMessage(msg: DocMessage) {
@@ -45,6 +46,9 @@ export function startPreview(params: URLSearchParams) {
 
     const page = doc.pages.find((p) => p.id === pageId) ?? doc.pages.find((p) => p.children.some((n) => n.id === id));
     const node = page?.children.find((n) => n.id === id);
+    const next = node && page ? model.signature(node, page.id) : undefined;
+    if (next && next === signature) return;
+    signature = next;
     const el = node ? renderNode({ ...node, hidden: false }, { doc, index: model.index }) : null;
     if (!node || !el) {
       document.title = "penna";

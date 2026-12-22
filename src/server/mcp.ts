@@ -10,6 +10,7 @@ import { gitBranch, repoName } from "./project.ts";
 
 export async function runMcp(root: string) {
   const skillDir = pkgPath("skill");
+  const sessionId = crypto.randomUUID();
   const client = new ExecClient(root, { ownProcess: true });
   const { version } = JSON.parse(fs.readFileSync(pkgPath("package.json"), "utf8")) as { version: string };
   const branch = gitBranch(root);
@@ -75,8 +76,10 @@ export async function runMcp(root: string) {
     "execute",
     {
       description:
-        "Run a JavaScript snippet that reads and edits this project's penna design (.penna/). One call can build a whole screen and screenshot it. Each call is atomic. Call read_skill first for the API.",
+        "Run a JavaScript snippet that reads and edits this project's penna design (.penna/). One call can build a whole screen and screenshot it. Edits commit before verification. Check the returned outcome and verification results. Call read_skill first for the API.",
       inputSchema: {
+        requestId: z.string().min(1).max(128).optional().describe("Reuse only for an identical retry in this session. Up to 128 recent receipts, ten minutes, without images."),
+        expectedRevision: z.number().int().nonnegative().optional().describe("Reject if the design changed since State().revision."),
         code: z.string().optional().describe("JavaScript snippet. Required unless editId is given."),
         editId: z.string().optional().describe("Id of a failed call to patch and re-run. Use with edits, without code."),
         edits: z
@@ -86,7 +89,7 @@ export async function runMcp(root: string) {
       },
     },
     async (args) => {
-      const r = await client.exec({ ...args, thread: ownThread() });
+      const r = await client.exec({ ...args, sessionId, thread: ownThread() });
       const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [
         { type: "text", text: `${r.text}\n\n${viewerLine(r.info.url)}` },
       ];
@@ -94,7 +97,7 @@ export async function runMcp(root: string) {
         content.push({ type: "text", text: `Screenshot: ${s.name} (${s.id})` });
         content.push({ type: "image", data: s.png, mimeType: "image/png" });
       }
-      return { content, isError: !r.ok };
+      return { content, isError: !r.ok, structuredContent: { replayed: r.replayed, outcome: r.outcome, revision: r.revision, verification: r.verification, truncated: r.truncated, editId: r.editId } };
     },
   );
 

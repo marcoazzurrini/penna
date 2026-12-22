@@ -17,6 +17,7 @@ const hash = (node: PennaNode) => crypto.createHash("sha1").update(JSON.stringif
  * changed. Only pages whose files changed are hashed again.
  */
 export class Wire {
+  private screens = new WeakMap<PennaNode, { hash: string; classes: Set<string> }>();
   private pages = new Map<string, PageState>();
   private tailwind: Tailwind;
   private project: string;
@@ -45,9 +46,15 @@ export class Wire {
         next.set(p.id, prev);
         continue;
       }
-      const state: PageState = { hashes: new Map(), classes: classesIn(p.children) };
+      const state: PageState = { hashes: new Map(), classes: new Set() };
       for (const n of p.children) {
-        const h = hash(n);
+        let screen = this.screens.get(n);
+        if (!screen) {
+          screen = { hash: hash(n), classes: classesIn([n]) };
+          if (Object.isFrozen(n)) this.screens.set(n, screen);
+        }
+        for (const cls of screen.classes) state.classes.add(cls);
+        const h = screen.hash;
         state.hashes.set(n.id, h);
         if (prev?.hashes.get(n.id) !== h) nodes.push({ page: p.id, hash: h, node: n });
       }

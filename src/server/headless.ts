@@ -14,7 +14,7 @@ export interface LayoutReport {
 /** Renders a page or node of a document, for screenshots and layout checks. */
 export interface Renderer {
   /** `id` is a page id or a node id. `index` finds the nodes of `doc`. */
-  screenshot(doc: PennaDoc, index: NodeLookup, id: string, scale?: number): Promise<Buffer>;
+  screenshot(doc: PennaDoc, index: NodeLookup, id: string, scale?: number, onLayout?: (report: LayoutReport) => void): Promise<Buffer>;
   layout(doc: PennaDoc, index: NodeLookup, id: string): Promise<LayoutReport>;
   /** Sample motion at several moments. With `image`, the frames come back as one picture. */
   film(doc: PennaDoc, index: NodeLookup, req: FilmRequest, image: boolean): Promise<{ report: FilmReport; png?: Buffer }>;
@@ -23,7 +23,7 @@ export interface Renderer {
 interface PennaWindow {
   __penna: {
     /** `css` is null when the stylesheet sent last time still applies. */
-    render(doc: PennaDoc, css: string | null, id: string, scale?: number): Promise<{ width: number; height: number }>;
+    render(doc: PennaDoc, css: string | null, id: string, scale?: number, check?: boolean): Promise<{ width: number; height: number; report?: LayoutReport }>;
     layout(doc: PennaDoc, css: string | null, id: string): Promise<LayoutReport>;
     filmStart(doc: PennaDoc, css: string | null, req: FilmRequest): Promise<FilmPseudo[]>;
     filmSample(): FilmReport;
@@ -133,11 +133,15 @@ export class Headless implements Renderer {
     return { subset, css: css === this.sentCss ? null : css, sent: css };
   }
 
-  screenshot(doc: PennaDoc, index: NodeLookup, id: string, scale?: number): Promise<Buffer> {
+  screenshot(doc: PennaDoc, index: NodeLookup, id: string, scale?: number, onLayout?: (report: LayoutReport) => void): Promise<Buffer> {
     return this.serial(async () => {
       const page = await this.ready();
       const { subset, css, sent } = this.payload(doc, index, id);
-      await page.evaluate(([d, c, n, s]) => (window as unknown as PennaWindow).__penna.render(d, c, n, s), [subset, css, id, scale] as const);
+      const { report } = await page.evaluate(
+        ([d, c, n, s, check]) => (window as unknown as PennaWindow).__penna.render(d, c, n, s, check),
+        [subset, css, id, scale, !!onLayout] as const,
+      );
+      if (report) onLayout?.(report);
       this.sentCss = sent;
       return page.locator("#stage").screenshot({ type: "png", animations: "disabled" });
     });

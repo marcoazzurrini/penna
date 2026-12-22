@@ -7,11 +7,16 @@ import type { Browser } from "playwright-core";
 import { WebSocket } from "ws";
 import net from "node:net";
 import { execFileSync, spawn } from "node:child_process";
-import { ExecClient, findServer } from "../src/server/client.ts";
 import { Headless } from "../src/server/headless.ts";
 import { indexDoc } from "../src/shared/tree.ts";
 import { pkgPath } from "../src/server/paths.ts";
-import { AlreadyRunning, lockFile, startServer, type PennaServer } from "../src/server/http.ts";
+import type { PennaServer } from "../src/server/http.ts";
+
+// Keep unknown-family behavior deterministic on cold, offline machines.
+process.env.PENNA_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "penna-server-fonts-"));
+fs.writeFileSync(path.join(process.env.PENNA_CACHE_DIR, "google-fonts.json"), "[]");
+const { ExecClient, findServer } = await import("../src/server/client.ts");
+const { AlreadyRunning, lockFile, startServer } = await import("../src/server/http.ts");
 
 let server: PennaServer;
 let url: string;
@@ -167,7 +172,7 @@ test("viewers are told about broken files", async () => {
   }
 });
 
-test("an incomplete fonts answer is not cached by the browser", async () => {
+test("unknown families are cacheable with known metadata", async () => {
   // "Not A Font" needs no request to Google, so the answer is complete even offline.
   const res = await fetch(url + "/fonts.css?f=" + encodeURIComponent("Not A Font"));
   assert.equal(res.headers.get("cache-control"), "max-age=3600");
@@ -264,4 +269,37 @@ test("a render that hangs is stopped, and the next one works", async (t) => {
     await headless.close();
     silent.close();
   }
+});
+
+test("local metrics require authorization, omit content, and can be reset", async () => {
+  const headers = { authorization: `Bearer ${server.info.token}` };
+  const path = url + "/api/stats";
+  assert.equal((await fetch(path)).status, 403);
+  await fetch(path, { method: "POST", headers });
+  await server.exec({ code: 'Print("private comment")' });
+  const stats = await (await fetch(path, { headers })).json();
+  assert.equal(stats.counts.unchanged, 1);
+  assert.equal(stats.phases.total.samples, 1);
+  assert.ok(!JSON.stringify(stats).includes("private comment"));
+  const reset = await (await fetch(path, { method: "POST", headers })).json();
+  assert.deepEqual(reset.counts, {});
+});
+
+test("dictation requires the viewer origin and a bounded PCM recording", async () => {
+  const send = (origin: string) => fetch(url + "/api/dictate", { method:"POST", headers:{ origin, "content-type":"audio/pcm" }, body:"short" });
+  assert.equal((await send("https://example.com")).status, 403);
+  assert.equal((await send(url)).status, 400);
+});
+
+test("Check and a scaled Screenshot share the original layout", async (t) => {
+  if (!chrome) return t.skip(NO_CHROME);
+  const r = await server.exec({ code: `
+    const frame = Insert(page, {style:{width:320,height:150}})
+    Check(frame)
+    Screenshot(frame, {scale:0.5})
+  ` });
+  assert.equal(r.shots.length, 1, r.text);
+  assert.match(r.text, /320×150/);
+  assert.equal(r.shots[0].png.readUInt32BE(16), 160);
+  assert.equal(r.verification?.length, 2);
 });

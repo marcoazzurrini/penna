@@ -184,12 +184,40 @@ test("the viewer marks layers by click and by rectangle, and sends the notes", a
     await page.keyboard.press("c");
     await page.locator("#viewport.commenting").waitFor();
 
-    // A click comments on the layer under the pointer.
+    // Send and Enter apply only to the active editor. A delayed acknowledgment must
+    // leave a new pin intact. The chat transport is a test double.
+    const gate = Promise.withResolvers<void>();
+    const deliver = server.chat.send;
+    server.chat.send = async (thread, text) => {
+      await deliver(thread, text);
+      await gate.promise;
+    };
     const title = await box("Title");
-    await page.mouse.click(title.x + 10, title.y + 10);
-    await page.locator(".c-pop textarea").fill("Bigger title");
+    const openTitle = () => page.mouse.click(title.x + 10, title.y + 10);
+    await openTitle();
+    await page.locator(".c-pop textarea").fill("Send me");
     await page.keyboard.press("Enter");
-    await page.locator(".c-pin").waitFor();
+    await page.locator("#comment-send:disabled").waitFor();
+    await openTitle();
+    await page.locator(".c-pop textarea").fill("Bigger title");
+    await page.locator(".c-pop .c-add").click();
+    gate.resolve();
+    await page.locator("#comment-note").filter({ hasText: "Sent 1 comment" }).waitFor();
+    server.chat.send = deliver;
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0].text.includes("Send me"));
+    assert.equal(await page.locator(".c-pin").count(), 1);
+    assert.equal(await page.locator(".c-pin").getAttribute("title"), "Bigger title");
+
+    await openTitle();
+    await page.locator(".c-pop textarea").fill("Only this");
+    await page.locator(".c-send").click();
+    await page.locator("#comment-send:enabled").waitFor();
+    assert.equal(sent.length, 2);
+    assert.ok(sent[1].text.includes("Only this"));
+    assert.ok(!sent[1].text.includes("Bigger title"));
+    assert.equal(await page.locator(".c-pin").count(), 1);
+    sent = [];
 
     // A rectangle comments on the layers fully inside it: Card, but not Side, and not
     // Label, which Card already covers.
@@ -212,13 +240,59 @@ test("the viewer marks layers by click and by rectangle, and sends the notes", a
     await openDemo();
     await page.locator(".c-pin").nth(1).waitFor();
 
+    if (!await page.locator("#viewport.commenting").count()) await page.keyboard.press("c");
+    await openTitle();
+    await page.locator(".c-pop textarea").fill("Still drafting");
     await page.locator("#comment-send").click();
     await page.locator("#comment-note").filter({ hasText: "Sent 2 comments" }).waitFor();
+    assert.equal(await page.locator(".c-pop textarea").inputValue(), "Still drafting");
+    assert.ok(!sent[0].text.includes("Still drafting"));
     assert.equal(await page.locator(".c-pin").count(), 0);
     assert.equal(sent.length, 1);
     assert.equal(sent[0].thread, "thread-editor");
     assert.ok(sent[0].text.includes(`Layers: "Title" (${ids.Title})\n   Comment: Bigger title`), sent[0].text);
     assert.ok(sent[0].text.includes(`Layers: "Card" (${ids.Card})\n   Comment: Round the corners`), sent[0].text);
+  } finally {
+    await page.close();
+  }
+});
+
+test("microphone transcribes into an editable comment without sending", async (t) => {
+  if (!chrome) return t.skip("Chrome is not installed");
+  const page = await chrome.newPage();
+  const count = sent.length;
+  try {
+    await page.addInitScript(() => {
+      navigator.mediaDevices.getUserMedia = async () => {
+        const ctx = new AudioContext();
+        const oscillator = ctx.createOscillator();
+        const output = ctx.createMediaStreamDestination();
+        oscillator.connect(output);
+        oscillator.start();
+        return output.stream;
+      };
+    });
+    let bytes = 0;
+    await page.route("**/api/dictate", (route) => {
+      bytes = route.request().postDataBuffer()?.length ?? 0;
+      return route.fulfill({ json: { text: "Make the title bigger" } });
+    });
+    await page.goto(server.info.url);
+    await page.locator("#pages button").getByText("Demo", { exact: true }).click();
+    await page.locator("#world .pn-top.cv").first().waitFor();
+    await page.keyboard.press("c");
+    await page.locator('#world [data-name="Title"]').click();
+    const mic = page.locator(".c-mic");
+    await page.locator(".c-pop textarea").fill("Please");
+    await mic.click();
+    await page.getByRole("button", { name: "Stop recording" }).waitFor();
+    // The test oscillator must produce more than the minimum recording length.
+    await page.waitForTimeout(1500);
+    await mic.click();
+    await page.locator(".c-send:enabled").waitFor({ timeout: 5000 });
+    assert.ok(bytes >= 6400, String(bytes) + " " + await page.locator(".c-status").textContent());
+    assert.equal(await page.locator(".c-pop textarea").inputValue(), "Please Make the title bigger");
+    assert.equal(sent.length, count);
   } finally {
     await page.close();
   }

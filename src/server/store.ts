@@ -1,10 +1,17 @@
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
+import { checkDirectory, checkRecovery, Conflict, missing, readDesign, RecoveryRequired, saveFiles, type Change } from "./files.ts";
 import { pageFileProblem, projectFileProblem } from "../shared/schema.ts";
-import { emptyDoc, type PageFile, type PennaDoc, type PennaPage, type ProjectFile } from "../shared/types.ts";
+import { emptyDoc, type PageFile, type PennaDoc, type PennaNode, type PennaPage, type ProjectFile } from "../shared/types.ts";
 
 const HISTORY_LIMIT = 50;
+const HISTORY_BYTES = 64 * 1024 * 1024;
+const snapshotBytes = (entry: Snapshot) => {
+  let total = 0;
+  for (const text of entry.values()) if (text) total += text.length * 2;
+  return total;
+};
 const PROJECT = "project.json";
 
 /** File contents keyed by path relative to `.penna/`. `null` means the file does not exist. */
@@ -53,7 +60,7 @@ export function pageSlug(name: string, taken: Iterable<string>): string {
 
 const pageFile = (id: string) => `pages/${id}.json`;
 const toText = (data: unknown) => JSON.stringify(data, null, 1) + "\n";
-const GITIGNORE = ".server.json\n.shots/\n";
+const GITIGNORE = ".server.json\n.shots/\n.penna-save-*/\n";
 
 /** The page id for a path like `pages/home.json`, or null for any other path. */
 function pageIdOf(rel: string): string | null {
@@ -70,6 +77,43 @@ function deepFreeze<T>(v: T): T {
     for (const k in v) deepFreeze(v[k]);
   }
   return v;
+}
+
+// Reuse only validated, frozen JSON. Never retain a snippet-owned object.
+const validated = new WeakSet<PennaNode>();
+const idsCache = new WeakMap<PennaNode, string[]>();
+
+function screenIds(top: PennaNode) {
+  const hit = idsCache.get(top);
+  if (hit) return hit;
+  const ids: string[] = [];
+  const visit = (n: PennaNode) => {
+    ids.push(n.id);
+    n.children?.forEach(visit);
+  };
+  visit(top);
+  idsCache.set(top, ids);
+  return ids;
+}
+
+function storedScreen(input: PennaNode) {
+  if (validated.has(input)) return input;
+  const node = JSON.parse(JSON.stringify(input)) as PennaNode;
+  const problem = pageFileProblem({ children: [node] });
+  if (problem) throw new Error(`Invalid design: ${problem}.`);
+  return deepFreeze(node);
+}
+
+/** Most edits leave the address space unchanged. Only inspect replaced screens. */
+function sameIds(before: PageFile | undefined, after: PageFile) {
+  const roots = before?.children;
+  const updated = after.children ?? [];
+  return roots && roots.length === updated.length && roots.every((top, i) => {
+    const next = updated[i];
+    if (top === next) return true;
+    const a = screenIds(top), b = screenIds(next);
+    return a.length === b.length && a.every((id, j) => id === b[j]);
+  });
 }
 
 /** Parse and check one design file. Returns its data, or what is wrong with it. */
@@ -109,6 +153,9 @@ export class Store extends EventEmitter {
   private pages = new Map<string, PennaPage>();
   /** Files on disk that are not valid designs, with the text that was rejected. */
   private broken = new Map<string, { text: string; problem: string }>();
+  recovery?: ReturnType<typeof checkRecovery>;
+  private blocked = "";
+  private duplicates = "";
   private undoStack: Snapshot[] = [];
   private redoStack: Snapshot[] = [];
   rev = 0;
@@ -125,6 +172,7 @@ export class Store extends EventEmitter {
   }
 
   ensureDir() {
+    checkDirectory(this.dir);
     if (!fs.existsSync(this.dir)) {
       fs.mkdirSync(this.dir, { recursive: true });
       fs.writeFileSync(path.join(this.dir, ".gitignore"), GITIGNORE);
@@ -134,8 +182,11 @@ export class Store extends EventEmitter {
   /** The whole project. Loaded on first use; empty until something is committed. */
   get(): PennaDoc {
     if (!this.doc) {
+      checkDirectory(this.dir);
+      this.recovery = checkRecovery(this.dir);
       this.migrate();
       for (const [rel, text] of this.read()) if (text !== null) this.accept(rel, text);
+      this.duplicates = this.identityProblem(this.parsed);
       this.doc = this.assemble();
     }
     return this.doc;
@@ -143,7 +194,7 @@ export class Store extends EventEmitter {
 
   /** One line for each broken file, saying what is wrong with it. */
   problems(): string[] {
-    return [...this.broken].map(([rel, b]) => `.penna/${rel} is ignored: ${b.problem}. Fix or delete the file.`);
+    return [this.blocked, this.duplicates].filter(Boolean).concat([...this.broken].map(([rel, b]) => `.penna/${rel} is ignored: ${b.problem}. Fix or delete the file.`));
   }
 
   /** Page ids that belong to broken files, so new pages must not use them. */
@@ -156,13 +207,19 @@ export class Store extends EventEmitter {
    * of the pages whose contents may differ from the stored ones; other pages are not
    * serialized again. Omit it to compare every page.
    */
-  commit(doc: PennaDoc, touched?: ReadonlySet<string>) {
+  commit(doc: PennaDoc, touched?: ReadonlySet<string>, base = this.rev, focus?: string) {
     this.get();
-    const prev = this.write(this.serialize(doc, touched));
-    if (!prev.size) return;
-    this.pushUndo(prev);
+    if (base !== this.rev) throw new Conflict("The design changed while this call was running. Read it again before editing.");
+    if (this.duplicates) throw new Conflict(this.duplicates);
+    const pages = new Map<string, PageFile>();
+    const bad = this.broken.get(PROJECT);
+    if (bad) throw new Error(`.penna/project.json is broken (${bad.problem}). Fix it before editing.`);
+    const prev = this.write(this.serialize(doc, touched, pages), pages);
+    if (!prev.size) return false;
+    this.pushHistory(this.undoStack, prev);
     this.redoStack = [];
-    this.changed(prev);
+    this.changed(prev, focus);
+    return true;
   }
 
   undo(): boolean {
@@ -184,21 +241,32 @@ export class Store extends EventEmitter {
       from.push(snap);
       return false;
     }
-    to.push(prev);
+    this.pushHistory(to, prev);
     this.changed(prev);
     return true;
   }
 
-  private pushUndo(prev: Snapshot) {
-    this.undoStack.push(prev);
-    if (this.undoStack.length > HISTORY_LIMIT) this.undoStack.shift();
+  private pushHistory(stack: Snapshot[], prev: Snapshot) {
+    stack.push(prev);
+    let bytes = 0;
+    for (let i = stack.length - 1; i >= 0; i--) {
+      bytes += snapshotBytes(stack[i]);
+      if (stack.length - i > HISTORY_LIMIT || (bytes > HISTORY_BYTES && i < stack.length - 1)) {
+        stack.splice(0, i + 1);
+        break;
+      }
+    }
   }
 
   /** `files` are the paths, relative to `.penna/`, whose contents changed. */
-  private changed(files: Snapshot) {
+  private changed(files: Snapshot, focus?: string) {
     this.doc = this.assemble();
     this.rev++;
-    this.emit("change", new Set(files.keys()));
+    // A listener failure must never turn a completed save into a retryable failure.
+    for (const listener of this.rawListeners("change")) {
+      try { listener.call(this, new Set(files.keys()), focus); }
+      catch { process.stderr.write("penna: a document listener failed after saving. Reconnect the viewer.\n"); }
+    }
   }
 
   /** Take `text` as the contents of `rel` if it is a valid design. Returns the problem if not. */
@@ -218,6 +286,7 @@ export class Store extends EventEmitter {
     // Parsed from text, so the stored copy is plain data, free of objects from the
     // snippet sandbox. Frozen, because sessions share it until they change a page.
     this.parsed.set(rel, deepFreeze(data));
+    if (pageIdOf(rel)) for (const node of (data as PageFile).children ?? []) validated.add(node);
     const id = pageIdOf(rel);
     if (id) this.pages.delete(id);
   }
@@ -234,49 +303,83 @@ export class Store extends EventEmitter {
    * Throws before writing anything if a file is broken on disk or the new contents are
    * not a valid design.
    */
-  private write(next: Snapshot): Snapshot {
-    const changes: { rel: string; text: string | null; cur: string | null; data?: unknown }[] = [];
+  private write(next: Snapshot, prepared?: Map<string, PageFile>): Snapshot {
+    if (this.blocked) throw new RecoveryRequired(this.blocked);
+    const changes: Change[] = [];
+    const proposed = new Map(this.parsed);
     for (const [rel, text] of next) {
       const cur = this.texts.get(rel) ?? null;
       if (cur === text) continue;
       const bad = this.broken.get(rel);
       if (bad) throw new Error(`.penna/${rel} is broken (${bad.problem}) and penna will not overwrite it. Fix or delete the file, then try again.`);
-      if (text === null) changes.push({ rel, text, cur });
+      let data: unknown;
+      if (text === null) proposed.delete(rel);
       else {
-        const result = check(rel, text);
+        const ready = prepared?.get(rel);
+        const result = ready ? { data: ready } : check(rel, text);
         if ("problem" in result) throw new Error(`Refusing to save an invalid design to .penna/${rel}: ${result.problem}.`);
-        changes.push({ rel, text, cur, data: result.data });
+        data = result.data;
+        proposed.set(rel, data);
       }
+      changes.push({ rel, text, cur, data });
     }
+    if (!changes.length) return new Map();
+    const changedIds = changes.some(({ rel, data }) =>
+      pageIdOf(rel) && (!data || !sameIds(this.parsed.get(rel) as PageFile | undefined, data as PageFile)));
+    const problem = this.duplicates || changedIds ? this.identityProblem(proposed) : "";
+    if (problem) throw new Conflict(problem);
+    this.ensureDir();
+    const ignore = path.join(this.dir, ".gitignore");
+    if (!fs.existsSync(ignore)) fs.writeFileSync(ignore, GITIGNORE, { flag: "wx" });
+    try {
+      const warning = saveFiles(this.dir, changes);
+      if (warning) this.blocked = warning;
+    } catch (err) {
+      if (err instanceof RecoveryRequired) this.blocked = err.message;
+      throw err;
+    }
+    this.duplicates = "";
     const prev: Snapshot = new Map();
     for (const { rel, text, cur, data } of changes) {
       prev.set(rel, cur);
-      const file = path.join(this.dir, rel);
-      if (text === null) {
-        fs.rmSync(file, { force: true });
-        this.forget(rel);
-      } else {
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file + ".tmp", text);
-        fs.renameSync(file + ".tmp", file);
-        this.keep(rel, text, data);
-      }
-    }
-    if (prev.size && !fs.existsSync(path.join(this.dir, ".gitignore"))) {
-      fs.writeFileSync(path.join(this.dir, ".gitignore"), GITIGNORE);
+      if (text === null) this.forget(rel);
+      else this.keep(rel, text, data);
     }
     return prev;
   }
 
+  /** A bare id must have one meaning for the viewer, components and agent alike. */
+  private identityProblem(files: Map<string, unknown>): string {
+    const owners = new Map<string, string>();
+    for (const rel of files.keys()) {
+      const page = pageIdOf(rel);
+      if (page) owners.set(page, rel);
+    }
+    for (const [rel, data] of files) {
+      if (!pageIdOf(rel)) continue;
+      for (const top of (data as PageFile).children ?? []) {
+        for (const id of screenIds(top)) {
+          const other = owners.get(id);
+          if (other) return `Duplicate id "${id}" in ${other} and ${rel}. Resolve it on disk before editing.`;
+          owners.set(id, rel);
+        }
+      }
+    }
+    return "";
+  }
+
   /** The file contents for `doc`, including deletions of pages that no longer exist. */
-  private serialize(doc: PennaDoc, touched?: ReadonlySet<string>): Snapshot {
+  private serialize(doc: PennaDoc, touched?: ReadonlySet<string>, prepared?: Map<string, PageFile>): Snapshot {
     const out: Snapshot = new Map();
     const ids = new Set(doc.pages.map((p) => p.id));
+    if (ids.size !== doc.pages.length) throw new Error("Duplicate page id.");
     for (const rel of this.texts.keys()) {
       const id = pageIdOf(rel);
       if (id && !ids.has(id)) out.set(rel, null);
     }
-    const project: ProjectFile = { version: 2, pages: doc.pages.map((p) => p.id) };
+    // Retain extension fields when round-tripping a supported format.
+    const { variables, themes, keyframes, ...metadata } = this.parsed.get(PROJECT) as ProjectFile ?? {};
+    const project: ProjectFile = { ...metadata, version: 2, pages: doc.pages.map((p) => p.id) };
     if (doc.variables && Object.keys(doc.variables).length) project.variables = doc.variables;
     if (doc.themes && Object.keys(doc.themes).length) project.themes = doc.themes;
     if (doc.keyframes && Object.keys(doc.keyframes).length) project.keyframes = doc.keyframes;
@@ -285,7 +388,12 @@ export class Store extends EventEmitter {
       if (!validId(p.id)) throw new Error(`Invalid page id "${p.id}".`);
       const rel = pageFile(p.id);
       if (touched && !touched.has(p.id) && this.texts.has(rel)) continue;
-      const page: PageFile = { version: 2, name: p.name, children: p.children };
+      const page: PageFile = { ...this.parsed.get(rel) as PageFile, version: 2, name: p.name, children: p.children };
+      if (prepared) {
+        if (typeof p.name !== "string") throw new Error("Page name must be a string.");
+        page.children = p.children.map(storedScreen);
+        prepared.set(rel, page);
+      }
       out.set(rel, toText(page));
     }
     return out;
@@ -316,13 +424,11 @@ export class Store extends EventEmitter {
 
   /** The contents of the given design files on disk, or of all of them. `null` means missing. */
   private read(only?: Iterable<string>): Snapshot {
+    checkDirectory(this.dir);
+    checkDirectory(path.join(this.dir, "pages"));
     const out: Snapshot = new Map();
     const read = (rel: string) => {
-      try {
-        out.set(rel, fs.readFileSync(path.join(this.dir, rel), "utf8"));
-      } catch {
-        out.set(rel, null);
-      }
+      out.set(rel, readDesign(path.join(this.dir, rel)));
     };
     if (only) {
       for (const rel of only) read(rel);
@@ -332,7 +438,7 @@ export class Store extends EventEmitter {
     let names: string[] = [];
     try {
       names = fs.readdirSync(path.join(this.dir, "pages"));
-    } catch {}
+    } catch (err) { if (!missing(err)) throw err; }
     for (const f of names) if (pageIdOf("pages/" + f)) read("pages/" + f);
     return out;
   }
@@ -345,15 +451,41 @@ export class Store extends EventEmitter {
     if (!fs.existsSync(this.dir) || fs.existsSync(path.join(this.dir, PROJECT))) return;
     const old = fs.readdirSync(this.dir).filter((f) => f.endsWith(".json") && !f.startsWith(".")).sort();
     const docs: { version: 1; pages: { id: string; name: string; children: PageFile["children"] }[]; variables?: Record<string, string>; themes?: ProjectFile["themes"] }[] = [];
+    const migrated: string[] = [];
     for (const f of old) {
       try {
-        const d = JSON.parse(fs.readFileSync(path.join(this.dir, f), "utf8"));
-        if (d && d.version === 1 && Array.isArray(d.pages)) docs.push(d);
+        const d = JSON.parse(readDesign(path.join(this.dir, f)) ?? "");
+        if (d && d.version === 1 && Array.isArray(d.pages)) {
+          if (!d.pages.every((page: unknown) => !pageFileProblem(page))) {
+            this.broken.set(f, { text: "", problem: "invalid legacy design" });
+            return;
+          }
+          docs.push(d);
+          migrated.push(f);
+        }
       } catch {}
     }
     if (!docs.length) return;
     const doc: PennaDoc = { version: 2, variables: {}, pages: [] };
+    const used = new Set<string>();
     for (const d of docs) {
+      // v1 ids were scoped to one file. Preserve local references when merging files.
+      const renamed = new Map<string, string>();
+      const visit = (n: PennaNode) => {
+        let id = n.id;
+        for (let i = 2; used.has(id); i++) id = n.id + "-" + i;
+        if (n.id !== id) renamed.set(n.id, id);
+        used.add(id);
+        n.id = id;
+        n.children?.forEach(visit);
+      };
+      const rewrite = (n: PennaNode) => {
+        if (n.ref) n.ref = renamed.get(n.ref) ?? n.ref;
+        if (n.overrides) n.overrides = Object.fromEntries(Object.entries(n.overrides).map(([k, v]) => [renamed.get(k) ?? k, v]));
+        n.children?.forEach(rewrite);
+      };
+      for (const p of d.pages) p.children?.forEach(visit);
+      for (const p of d.pages) p.children?.forEach(rewrite);
       Object.assign(doc.variables!, d.variables ?? {});
       for (const t in d.themes ?? {}) (doc.themes ??= {})[t] = { ...(doc.themes?.[t] ?? {}), ...d.themes![t] };
       for (const p of d.pages) doc.pages.push({ id: pageSlug(String(p.name), doc.pages.map((x) => x.id)), name: p.name, children: p.children });
@@ -367,7 +499,7 @@ export class Store extends EventEmitter {
     }
     const backup = path.join(this.dir, ".v1-backup");
     fs.mkdirSync(backup, { recursive: true });
-    for (const f of old) fs.renameSync(path.join(this.dir, f), path.join(backup, f));
+    for (const f of migrated) fs.renameSync(path.join(this.dir, f), path.join(backup, f));
   }
 
   /** Pick up edits made outside penna, such as git checkouts or hand edits. */
@@ -392,7 +524,8 @@ export class Store extends EventEmitter {
       this.syncTimer = setTimeout(() => {
         const only = this.pending === "all" ? undefined : this.pending;
         this.pending = new Set();
-        this.sync(only);
+        try { this.sync(only); }
+        catch { process.stderr.write("penna: cannot read design files. Keeping the last good revision.\n"); }
       }, 60);
     });
   }
@@ -435,8 +568,9 @@ export class Store extends EventEmitter {
       }
     }
     if (!prev.size && !problemsChanged) return;
+    this.duplicates = this.identityProblem(this.parsed);
     if (prev.size) {
-      this.pushUndo(prev);
+      this.pushHistory(this.undoStack, prev);
       this.redoStack = [];
     }
     this.changed(prev);

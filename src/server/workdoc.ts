@@ -49,11 +49,11 @@ const sharedIndexes = new WeakMap<PennaPage, PageIndex>();
 
 /**
  * A session's working copy of the document. It starts as a view of the stored, frozen
- * document and copies a page the first time that page is changed, so a snippet costs
+ * document and copies a screen the first time it is changed, so a snippet costs
  * only as much as the pages it edits. Lookups by id and by name use per-page indexes
  * that are kept up to date as nodes move.
  *
- * Copying a page replaces its node objects. Take a node through `ownNode` or
+ * Copying a screen replaces its node objects. Take a node through `ownNode` or
  * `ownContainer` before changing it, and use what they return.
  */
 export class WorkDoc implements NodeLookup {
@@ -115,6 +115,13 @@ export class WorkDoc implements NodeLookup {
       if (hit) return hit;
     }
     return undefined;
+  }
+
+  nameOf(id: string): string {
+    const t = this.tryResolve(id);
+    if (t?.kind === "node") return t.loc.node.name ?? id;
+    if (t?.kind === "page") return t.page.name;
+    return id;
   }
 
   tryResolve(path: string): Target | undefined {
@@ -185,7 +192,7 @@ export class WorkDoc implements NodeLookup {
   /** This session's own copy of `page`, made on first use. */
   ownPage(page: PennaPage): PennaPage {
     if (this.owned.has(page)) return page;
-    const copy = structuredClone(page);
+    const copy = { ...page, children: [...page.children] };
     this.doc.pages[this.doc.pages.indexOf(page)] = copy;
     this.owned.set(copy, new PageIndex(copy));
     this.touched.add(copy.id);
@@ -194,8 +201,15 @@ export class WorkDoc implements NodeLookup {
 
   /** The location of the same node in this session's own copy of its page. */
   ownNode(loc: Located): Located {
-    if (this.owned.has(loc.page)) return loc;
-    return this.owned.get(this.ownPage(loc.page))!.ids.get(loc.node.id)!;
+    const page = this.ownPage(loc.page);
+    const index = this.owned.get(page)!;
+    const current = index.ids.get(loc.node.id)!;
+    if (!Object.isFrozen(current.top)) return current;
+    const top = structuredClone(current.top);
+    index.remove(current.top);
+    page.children[page.children.indexOf(current.top)] = top;
+    index.add(top, page, page, top);
+    return index.ids.get(loc.node.id)!;
   }
 
   ownContainer(c: PennaNode | PennaPage): PennaNode | PennaPage {

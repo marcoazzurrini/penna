@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { before, beforeEach, test } from "node:test";
+import { afterEach, before, beforeEach, test } from "node:test";
 import { DocModel } from "../src/client/model.ts";
 import { Executor } from "../src/server/execute.ts";
 import type { Renderer } from "../src/server/headless.ts";
@@ -20,6 +20,7 @@ const iconDir = path.join(resolveDep("lucide-static"), "icons");
 
 let store: Store;
 let exec: Executor;
+afterEach(() => exec.close());
 /** The films the snippet asked for, and what the fake renderer answers. */
 let films: { req: FilmRequest; image: boolean }[];
 let report: FilmReport;
